@@ -1,0 +1,529 @@
+{
+  "events": [
+    [
+      "context",
+      {
+        "messages": [
+          {
+            "content": "system",
+            "role": "system"
+          },
+          {
+            "content": "task",
+            "role": "user"
+          },
+          {
+            "content": "SUMMARY",
+            "extra": {
+              "summary": true
+            },
+            "role": "assistant"
+          },
+          {
+            "content": "think 4",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": "{\"command\": \"cmd 4\"}",
+                  "name": "bash"
+                },
+                "id": "c4",
+                "type": "function"
+              }
+            ]
+          },
+          {
+            "content": "out 4 xxxxxxxxxx",
+            "role": "tool",
+            "tool_call_id": "c4"
+          },
+          {
+            "content": "think 5",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": "{\"command\": \"cmd 5\"}",
+                  "name": "bash"
+                },
+                "id": "c5",
+                "type": "function"
+              }
+            ]
+          },
+          {
+            "content": "out 5 xxxxxxxxxx",
+            "role": "tool",
+            "tool_call_id": "c5"
+          }
+        ],
+        "reason": "compaction"
+      }
+    ],
+    [
+      "messages",
+      {
+        "messages": [
+          {
+            "content": "Recent public conversation (restored):\n...",
+            "role": "user"
+          }
+        ]
+      }
+    ],
+    [
+      "messages",
+      {
+        "messages": [
+          {
+            "content": "next",
+            "extra": {
+              "response": {
+                "usage": {
+                  "prompt_tokens": 10
+                }
+              }
+            },
+            "role": "assistant"
+          }
+        ]
+      }
+    ]
+  ],
+  "messages": [
+    {
+      "content": "system",
+      "role": "system"
+    },
+    {
+      "content": "task",
+      "role": "user"
+    },
+    {
+      "content": "SUMMARY",
+      "extra": {
+        "summary": true
+      },
+      "role": "assistant"
+    },
+    {
+      "content": "think 4",
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{\"command\": \"cmd 4\"}",
+            "name": "bash"
+          },
+          "id": "c4",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "out 4 xxxxxxxxxx",
+      "role": "tool",
+      "tool_call_id": "c4"
+    },
+    {
+      "content": "think 5",
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{\"command\": \"cmd 5\"}",
+            "name": "bash"
+          },
+          "id": "c5",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "out 5 xxxxxxxxxx",
+      "role": "tool",
+      "tool_call_id": "c5"
+    },
+    {
+      "content": "Recent public conversation (restored):\n...",
+      "role": "user"
+    },
+    {
+      "content": "next",
+      "extra": {
+        "response": {
+          "usage": {
+            "prompt_tokens": 10
+          }
+        }
+      },
+      "role": "assistant"
+    }
+  ],
+  "restores": [
+    false
+  ],
+  "segments": [
+    {
+      "kind": "solver",
+      "messages": [
+        {
+          "content": "system",
+          "role": "system"
+        },
+        {
+          "content": "task",
+          "role": "user"
+        },
+        {
+          "content": "think 0",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"command\": \"cmd 0\"}",
+                "name": "bash"
+              },
+              "id": "c0",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "out 0 xxxxxxxxxx",
+          "role": "tool",
+          "tool_call_id": "c0"
+        },
+        {
+          "content": "think 1",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"command\": \"cmd 1\"}",
+                "name": "bash"
+              },
+              "id": "c1",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "out 1 xxxxxxxxxx",
+          "role": "tool",
+          "tool_call_id": "c1"
+        },
+        {
+          "content": "[Message from agent2]: hello",
+          "role": "user"
+        },
+        {
+          "content": "think 2",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"command\": \"cmd 2\"}",
+                "name": "bash"
+              },
+              "id": "c2",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "out 2 xxxxxxxxxx",
+          "role": "tool",
+          "tool_call_id": "c2"
+        },
+        {
+          "content": "bad format",
+          "extra": {
+            "interrupt_type": "FormatError"
+          },
+          "role": "user"
+        },
+        {
+          "content": "think 3",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"command\": \"cmd 3\"}",
+                "name": "bash"
+              },
+              "id": "c3",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "out 3 xxxxxxxxxx",
+          "role": "tool",
+          "tool_call_id": "c3"
+        },
+        {
+          "content": "[Message from coordinator]: ruling",
+          "role": "user"
+        },
+        {
+          "content": "think 4",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"command\": \"cmd 4\"}",
+                "name": "bash"
+              },
+              "id": "c4",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "out 4 xxxxxxxxxx",
+          "role": "tool",
+          "tool_call_id": "c4"
+        },
+        {
+          "content": "think 5",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"command\": \"cmd 5\"}",
+                "name": "bash"
+              },
+              "id": "c5",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "out 5 xxxxxxxxxx",
+          "role": "tool",
+          "tool_call_id": "c5"
+        }
+      ]
+    },
+    {
+      "kind": "summarizer",
+      "messages": [
+        {
+          "content": "system",
+          "role": "system"
+        },
+        {
+          "content": "task",
+          "role": "user"
+        },
+        {
+          "content": "think 0",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"command\": \"cmd 0\"}",
+                "name": "bash"
+              },
+              "id": "c0",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "out 0 xxxxxxxxxx",
+          "role": "tool",
+          "tool_call_id": "c0"
+        },
+        {
+          "content": "think 1",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"command\": \"cmd 1\"}",
+                "name": "bash"
+              },
+              "id": "c1",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "out 1 xxxxxxxxxx",
+          "role": "tool",
+          "tool_call_id": "c1"
+        },
+        {
+          "content": "[Message from agent2]: hello",
+          "role": "user"
+        },
+        {
+          "content": "think 2",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"command\": \"cmd 2\"}",
+                "name": "bash"
+              },
+              "id": "c2",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "out 2 xxxxxxxxxx",
+          "role": "tool",
+          "tool_call_id": "c2"
+        },
+        {
+          "content": "bad format",
+          "role": "user"
+        },
+        {
+          "content": "think 3",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"command\": \"cmd 3\"}",
+                "name": "bash"
+              },
+              "id": "c3",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "out 3 xxxxxxxxxx",
+          "role": "tool",
+          "tool_call_id": "c3"
+        },
+        {
+          "content": "[Message from coordinator]: ruling",
+          "role": "user"
+        },
+        {
+          "content": "You are summarizing the transcript below so the agent can continue in a fresh context without re-running commands. You are an outside observer of the conversation, not its next participant \u2014 output the summary as a single text response.\n\nThe system prompt and the original task are preserved separately \u2014 DO NOT restate them. Focus on what would otherwise be LOST when the prior turns are discarded.\n\nCite only what actually appears in the transcript. Do NOT invent line counts, file sizes, line numbers, or file contents you did not see. If you don't know a value, omit the field rather than guessing.\n\nOutput ONLY the summary, using these exact section headings. Quote verbatim where stated; paraphrasing forces the agent to re-run commands.\n\n## FILE MAP\nOne line per file the agent has touched (read, edited, or referenced):\n    `<path>`: <one-phrase description of what it contains>. Read so far: <line ranges or \"all\" or \"first N lines\" \u2014 only if known from `wc`, `head`, `tail`, or `sed -n` output above>. Modified: <yes/no>.\nInclude `<line_count> lines` ONLY if a `wc -l` was actually run on it.\n\n## RELEVANT CODE READ\nFor each file the agent read, quote the lines that matter for the task, verbatim, with citations:\n\n    `<path>` lines `<a>-<b>`: <one-line note on why this region matters>\n    ```\n    <verbatim snippet \u2014 exact indentation>\n    ```\n\nInclude the parts likely needed again (definitions, key call sites, similar patterns nearby, struct shapes). Skip true boilerplate (license headers, unused imports). If a file was read and nothing in it matters, write one line: `<path>: read, nothing relevant`.\n\n## KEY SYMBOLS / IDENTIFIERS\nFlat list of important names the agent has discovered, with locations:\n`<name>` -> `<path>:<line>` \u2014 <one-phrase role>.\nOnly include locations actually seen in the transcript.\n\n## SEARCH RESULTS WORTH KEEPING\nFor each grep/find/ls/git-log: command + only the matches that matter:\n    `<cmd>` -> `<file>:<line>: <verbatim match>`.\nAlso note negative results: `<cmd>` -> no matches.\n\n## EDITS ALREADY APPLIED\nFor each edit (sed/echo>/cat-heredoc/python-write):\n    `<path>` <one-line description>:\n    ```diff\n    - <before>\n    + <after>\n    ```\n\n## BUILD / TEST OUTPUT\nFor each test/build run: command, exit code, verbatim error lines (with `<file>:<line>:` refs). Skip pass noise.\n\n## COLLEAGUE MESSAGES\nEvery send_message sent and `[Message from \u2026]` received, verbatim, chronological.\n\n## OPEN QUESTIONS / UNREAD REGIONS\nWhat still needs investigation. Be specific \u2014 list file paths + line ranges + what to look for, so the next read is targeted not exploratory.\n\n## CURRENT PLAN\nThe most recent stated plan and the immediate next intended step.\n\nSections with no content: write `(none)`. Begin with `## FILE MAP` \u2014 no preamble.",
+          "role": "user"
+        },
+        {
+          "content": "SUMMARY",
+          "extra": {
+            "summary": true
+          },
+          "role": "assistant"
+        }
+      ]
+    }
+  ],
+  "summaries": [
+    {
+      "kwargs": {},
+      "messages": [
+        {
+          "content": "system",
+          "role": "system"
+        },
+        {
+          "content": "task",
+          "role": "user"
+        },
+        {
+          "content": "think 0",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"command\": \"cmd 0\"}",
+                "name": "bash"
+              },
+              "id": "c0",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "out 0 xxxxxxxxxx",
+          "role": "tool",
+          "tool_call_id": "c0"
+        },
+        {
+          "content": "think 1",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"command\": \"cmd 1\"}",
+                "name": "bash"
+              },
+              "id": "c1",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "out 1 xxxxxxxxxx",
+          "role": "tool",
+          "tool_call_id": "c1"
+        },
+        {
+          "content": "[Message from agent2]: hello",
+          "role": "user"
+        },
+        {
+          "content": "think 2",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"command\": \"cmd 2\"}",
+                "name": "bash"
+              },
+              "id": "c2",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "out 2 xxxxxxxxxx",
+          "role": "tool",
+          "tool_call_id": "c2"
+        },
+        {
+          "content": "bad format",
+          "extra": {
+            "interrupt_type": "FormatError"
+          },
+          "role": "user"
+        },
+        {
+          "content": "think 3",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"command\": \"cmd 3\"}",
+                "name": "bash"
+              },
+              "id": "c3",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "out 3 xxxxxxxxxx",
+          "role": "tool",
+          "tool_call_id": "c3"
+        },
+        {
+          "content": "[Message from coordinator]: ruling",
+          "role": "user"
+        }
+      ]
+    }
+  ]
+}

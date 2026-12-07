@@ -27,6 +27,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from typing import Literal
 
 from cooperagents import verification as _verification
 from cooperagents.agent_coordination_types import AgentCoordinatorConfig, GateConfig
@@ -55,7 +56,8 @@ def _load_env(path: str | None = None) -> None:
 MODEL = os.getenv("AZURE_OPENAI_DEPLOYMENT", "gpt-5.5-hao")
 
 
-def run_solo(item: WorkItem, *, run_name: str, logs_dir: Path, step_limit: int, agent_time_limit: int | None = None) -> dict:
+def run_solo(item: WorkItem, *, run_name: str, logs_dir: Path, step_limit: int, agent_time_limit: int | None = None,
+             context_policy: Literal["v0", "v1"] = "v0", context_window: int | None = None) -> dict:
     feats = sorted(item.features)
     objective = "\n\n---\n\n".join(f"## Feature {f}\n\n{read_feature(item.repo, item.task_id, f)}" for f in feats)
     run_id = uuid.uuid4().hex[:8]
@@ -73,7 +75,8 @@ def run_solo(item: WorkItem, *, run_name: str, logs_dir: Path, step_limit: int, 
         worker="mini_swe",
         model=MODEL,
     )
-    harness = UnifiedHarness(bus=InMemoryBus(run_id), step_limit=step_limit, command_timeout=300)
+    harness = UnifiedHarness(bus=InMemoryBus(run_id), step_limit=step_limit, command_timeout=300,
+                             context_policy=context_policy, context_window=context_window)
     img = image_name(item.repo, item.task_id)
     res = harness.run(spec, env_factory=lambda _id, _i=img: task_environment(_i))
     write_run_outputs(res, run_name=run_name, logs_dir=logs_dir, setting="solo", model=MODEL)
@@ -289,6 +292,8 @@ def run_team(
     only_first_repair_checkpoint: bool = False,
     collect_source_conflicts: bool = False,
     agent_overrides_sha256: str | None = None,
+    context_policy: Literal["v0", "v1"] = "v0",
+    context_window: int | None = None,
 ) -> dict:
     feats = sorted(item.features)
     if reverse_order:
@@ -399,6 +404,8 @@ def run_team(
         stop_after_repair_checkpoint=stop_after_repair_checkpoint,
         only_first_repair_checkpoint=only_first_repair_checkpoint,
         collect_source_conflicts=collect_source_conflicts,
+        context_policy=context_policy,
+        context_window=context_window,
     )
     img = image_name(item.repo, item.task_id)
     selector = None
@@ -451,6 +458,8 @@ def run_team(
             planning_step_limit=planning_step_limit,
             planning_time_limit_s=planning_time_limit,
             worker_reminder_interval=worker_reminder_interval,
+            context_policy=context_policy,
+            context_window=context_window,
         )
     try:
         worker_ids = {a.agent_id for a in assignments}
@@ -597,6 +606,9 @@ def main() -> None:
     ap.add_argument("--pairs", nargs="*", default=None, help="repo:task:f1,f2 ...")
     ap.add_argument("--max-agents", type=int, default=3)
     ap.add_argument("--step-limit", type=int, default=30)
+    ap.add_argument("--context-policy", choices=("v0", "v1"), default="v0",
+                    help="worker context compaction: v0 (default) or v1 ante-style folding at 0.6 x --context-window")
+    ap.add_argument("--context-window", type=int, default=None, help="worker model context window in tokens (required by v1)")
     ap.add_argument("--agent-time-limit", type=int, default=0, help="per-worker wall-clock seconds; 0 disables")
     ap.add_argument("--concurrency", type=int, default=1, help="pairs to run in parallel")
     ap.add_argument("--eval-concurrency", type=int, default=4, help="parallel evals (lower under emulation)")
@@ -724,6 +736,8 @@ def main() -> None:
                     help="training collection only: also capture source conflict blocks despite a healthy gate")
     ap.add_argument("--skip-eval", action="store_true", help="write generation artifacts without scoring")
     args = ap.parse_args()
+    if args.context_policy == "v1" and (args.context_window is None or args.context_window <= 0):
+        ap.error("--context-policy v1 requires a positive --context-window")
     if args.persist_worker_patches and (not args.team_only or args.solo_only or not args.no_seed or args.capture_merged_state):
         ap.error("--persist-worker-patches requires --team-only --no-seed and excludes --capture-merged-state")
     if args.capture_merged_state:
@@ -881,7 +895,8 @@ def main() -> None:
         try:
             if not args.team_only and not solo_skip:
                 s = run_solo(item, run_name=args.solo_name, logs_dir=logs_dir, step_limit=args.step_limit,
-                             agent_time_limit=args.agent_time_limit or None)
+                             agent_time_limit=args.agent_time_limit or None,
+                             context_policy=args.context_policy, context_window=args.context_window)
             if not args.solo_only and not team_skip:
                 t = run_team(
                     item,
@@ -948,6 +963,8 @@ def main() -> None:
                     stop_after_repair_checkpoint=args.stop_after_repair_checkpoint,
                     only_first_repair_checkpoint=args.only_first_repair_checkpoint,
                     collect_source_conflicts=args.collect_source_conflicts,
+                    context_policy=args.context_policy,
+                    context_window=args.context_window,
                 )
         except Exception as e:  # noqa: BLE001 - one bad pair (e.g. missing/arch-incompatible image) must not abort the run
             print(f"  SKIP {tag}: {type(e).__name__}: {str(e)[:160]}", flush=True)

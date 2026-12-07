@@ -212,6 +212,9 @@ class LitellmModel:
         expected = sampling_kwargs(temperature=merged.get("temperature"), worker=worker_sampling)
         expected_extra = expected.pop("extra_body", {})
         expected.update(expected_extra)
+        for name in ("max_tokens", "max_completion_tokens"):
+            if name in kwargs and name in expected:
+                expected[name] = kwargs[name]  # an explicit per-call cap (v1 summary) wins over env
         if verify_wire:
             for name in ("max_tokens", "max_completion_tokens"):
                 if name in merged:
@@ -377,7 +380,7 @@ class LitellmModel:
                 parts.append(f"[{role}]\n{content}\n")
         return "\n".join(parts)
 
-    def summarize_context(self, messages: list[dict], summary_prompt: str) -> dict:
+    def summarize_context(self, messages: list[dict], summary_prompt: str, *, max_tokens: int | None = None) -> dict:
         """Call the model to summarize conversation history for context compaction.
 
         The prior conversation is serialized into a single user message as a
@@ -385,6 +388,10 @@ class LitellmModel:
         model as an outside observer producing a summary, preventing mode
         contamination where the model continues the conversation as the next
         assistant turn.
+
+        ``max_tokens`` caps the summary output on the LiteLLM path, under whichever
+        token field the configured model kwargs already use; omitted, the request is
+        unchanged. An injected completion binding keeps its own summary budget.
         """
         prepared = self._prepare_messages_for_api(messages)
         transcript = self._serialize_transcript_for_summary(prepared)
@@ -398,12 +405,16 @@ class LitellmModel:
         # litellm.completion here can hang FOREVER on a dead pooled socket
         # (the httpx read timeout does not arm — observed as agents wedged
         # >50min inside compaction with no retry and no timeout).
+        limit = {}
+        if max_tokens is not None:
+            key = "max_completion_tokens" if "max_completion_tokens" in self.config.model_kwargs else "max_tokens"
+            limit = {key: max_tokens}
         if self.completion is not None:
             response = self._query(summary_messages, _tools=None)
         else:
             for attempt in retry(logger=logger, abort_exceptions=self.abort_exceptions):
                 with attempt:
-                    response = self._query(summary_messages, _tools=None)
+                    response = self._query(summary_messages, _tools=None, **limit)
         cost_output = self._calculate_cost(
             response, model=self.completion.summary_settings.model if self.completion else None
         )
