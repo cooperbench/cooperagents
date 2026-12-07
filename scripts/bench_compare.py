@@ -56,8 +56,16 @@ def _load_env(path: str | None = None) -> None:
 MODEL = os.getenv("AZURE_OPENAI_DEPLOYMENT", "gpt-5.5-hao")
 
 
-def run_solo(item: WorkItem, *, run_name: str, logs_dir: Path, step_limit: int, agent_time_limit: int | None = None,
-             context_policy: Literal["v0", "v1"] = "v0", context_window: int | None = None) -> dict:
+def run_solo(
+    item: WorkItem,
+    *,
+    run_name: str,
+    logs_dir: Path,
+    step_limit: int,
+    agent_time_limit: int | None = None,
+    context_policy: Literal["v0", "v1"] = "v0",
+    context_window: int | None = None,
+) -> dict:
     feats = sorted(item.features)
     objective = "\n\n---\n\n".join(f"## Feature {f}\n\n{read_feature(item.repo, item.task_id, f)}" for f in feats)
     run_id = uuid.uuid4().hex[:8]
@@ -75,8 +83,9 @@ def run_solo(item: WorkItem, *, run_name: str, logs_dir: Path, step_limit: int, 
         worker="mini_swe",
         model=MODEL,
     )
-    harness = UnifiedHarness(bus=InMemoryBus(run_id), step_limit=step_limit, command_timeout=300,
-                             context_policy=context_policy, context_window=context_window)
+    harness = UnifiedHarness(
+        bus=InMemoryBus(run_id), step_limit=step_limit, command_timeout=300, context_policy=context_policy, context_window=context_window
+    )
     img = image_name(item.repo, item.task_id)
     res = harness.run(spec, env_factory=lambda _id, _i=img: task_environment(_i))
     write_run_outputs(res, run_name=run_name, logs_dir=logs_dir, setting="solo", model=MODEL)
@@ -218,7 +227,8 @@ def _planning_completion(model_name: str, *, worker: bool):
                     timeout=request.settings.timeout,
                     **(
                         {"tool_choice": request.tool_choice}
-                        if request.tool_choice and os.getenv("COOPER_SEND_TOOL_CHOICE", "true").lower() != "false" else {}
+                        if request.tool_choice and os.getenv("COOPER_SEND_TOOL_CHOICE", "true").lower() != "false"
+                        else {}
                     ),
                     **request.settings.generation,
                 )
@@ -281,6 +291,7 @@ def run_team(
     n_agents: int = 2,
     completion_gate: bool = False,
     presub_merge: bool = False,
+    presub_merge_policy: str = "v0",
     verification_js_build: bool = False,
     repair_attempts: int = 1,
     langfuse: bool = False,
@@ -300,9 +311,7 @@ def run_team(
         feats = list(reversed(feats))
     if claim_mode:
         # TK6: every agent gets the WHOLE objective; the board carries the split.
-        bundle = "\n\n---\n\n".join(
-            f"## Feature {f}\n\n{read_feature(item.repo, item.task_id, f)}" for f in feats
-        )
+        bundle = "\n\n---\n\n".join(f"## Feature {f}\n\n{read_feature(item.repo, item.task_id, f)}" for f in feats)
         assignments = [
             Assignment(
                 agent_id=f"agent{i + 1}",
@@ -368,13 +377,19 @@ def run_team(
         allow_spawn_tool=allow_spawn,
         repair_attempts=repair_attempts,
         completion_gate=(
-            partial(_verification.validate, merged=presub_merge, build_artifact=None,
-                    **({"js_build": True} if verification_js_build else {}))
-        ) if (completion_gate or presub_merge) else None,
-        select_integration=(
-            lambda patches: max(range(len(patches)), key=lambda i: len(patches[i]))
-        ) if presub_merge else None,
+            partial(
+                _verification.validate, merged=presub_merge, build_artifact=None, **({"js_build": True} if verification_js_build else {})
+            )
+        )
+        if (completion_gate or presub_merge)
+        else None,
+        presub_merge_policy=presub_merge_policy,
+        select_integration=(lambda patches: max(range(len(patches)), key=lambda i: len(patches[i])))
+        if presub_merge and presub_merge_policy == "v0"
+        else None,
     )
+    if presub_merge_policy == "v1" and not presub_merge:
+        raise ValueError("v1 requires presub_merge")
     pair_dir = _pair_dir(logs_dir / run_name, "team", item)
     notebook_path = (pair_dir / "coordination" / run_id / "notebook.md").resolve() if coordinator and coordinator_notebook else None
     if agent_coordinator and agent_coordinator_config is None:
@@ -392,9 +407,14 @@ def run_team(
         coordinator_implementation_enabled=coordinator_implementation_enabled,
         coordinator_completion=_planning_completion(spec.model, worker=False) if coordination_mode == "group-chat-planning" else None,
         worker_completion=_planning_completion(spec.model, worker=True) if coordination_mode == "group-chat-planning" else None,
-        initial_plan=(InitialPlan.load(initial_plan_path(initial_plan_dir, f"{item.repo}:{item.task_id}:{','.join(map(str, feats))}"),
-                                       expected_pair=f"{item.repo}:{item.task_id}:{','.join(map(str, feats))}")
-                      if initial_plan_dir is not None else None),
+        initial_plan=(
+            InitialPlan.load(
+                initial_plan_path(initial_plan_dir, f"{item.repo}:{item.task_id}:{','.join(map(str, feats))}"),
+                expected_pair=f"{item.repo}:{item.task_id}:{','.join(map(str, feats))}",
+            )
+            if initial_plan_dir is not None
+            else None
+        ),
         planning_step_limit=planning_step_limit,
         planning_time_limit_s=planning_time_limit,
         worker_reminder_interval=worker_reminder_interval,
@@ -418,9 +438,13 @@ def run_team(
     if agent_coordinator_config is not None:
         gate = agent_coordinator_config.gate
         agent_fields = dict(
-            agent_gate=gate.policy, agent_gate_model=gate.model, agent_gate_base_url=gate.base_url,
-            agent_gate_threshold=gate.wake_threshold, agent_gate_timeout=gate.timeout_s,
-            agent_wake_budget=gate.wake_budget, agent_opening=agent_coordinator_config.opening,
+            agent_gate=gate.policy,
+            agent_gate_model=gate.model,
+            agent_gate_base_url=gate.base_url,
+            agent_gate_threshold=gate.wake_threshold,
+            agent_gate_timeout=gate.timeout_s,
+            agent_wake_budget=gate.wake_budget,
+            agent_opening=agent_coordinator_config.opening,
             agent_spec_check=agent_coordinator_config.spec_check,
             agent_reasoning_effort=agent_coordinator_config.reasoning_effort,
             agent_max_retries=agent_coordinator_config.max_retries,
@@ -433,7 +457,8 @@ def run_team(
             agent_wake_reserve=agent_coordinator_config.wake_reserve,
             agent_spec_check_time_limit_s=agent_coordinator_config.spec_check_time_limit_s,
             agent_random_seed=gate.random_seed if gate.policy == "random" else None,
-            agent_random_wakes=gate.random_wakes, agent_random_step_horizon=gate.random_step_horizon,
+            agent_random_wakes=gate.random_wakes,
+            agent_random_step_horizon=gate.random_step_horizon,
         )
     if record_trajectory or checkpoint_repair:
         if best_of_n != 1 or decompose or adaptive or (not coop_tools and not capture_merged_state):
@@ -444,6 +469,7 @@ def run_team(
             "harness",
             "pair_start",
             run_id=run_id,
+            **({"presub_merge_policy": presub_merge_policy} if presub_merge_policy == "v1" else {}),
             repo=item.repo,
             task_id=item.task_id,
             features=feats,
@@ -471,7 +497,8 @@ def run_team(
 
             def make_env(actor_id: str):
                 env = task_environment(
-                    img, volumes=volumes or None,
+                    img,
+                    volumes=volumes or None,
                     coordinator_dir=notebook_path.parent if notebook_path is not None and actor_id in worker_ids else None,
                 )
                 if verification_js_build and spec.completion_gate is not None and actor_id in worker_ids:
@@ -515,7 +542,16 @@ def read_eval(logs_dir: Path, run_name: str, setting: str, item: WorkItem) -> tu
     Feature-level counts double the measurement resolution — essential in
     low-pass-rate regimes (small models) where pair-level deltas drown in noise.
     """
-    p = _pair_dir(logs_dir / run_name, setting, item) / "eval.json"
+    pair_dir = _pair_dir(logs_dir / run_name, setting, item)
+    result_path = pair_dir / "result.json"
+    if result_path.is_file():
+        try:
+            result = json.loads(result_path.read_text())
+            if result.get("metrics", {}).get("merged_state", {}).get("integration_mode") == "terminal_conflict":
+                return False, 0
+        except (OSError, ValueError, AttributeError):
+            pass
+    p = pair_dir / "eval.json"
     if not p.is_file():
         return None
     e = json.loads(p.read_text())
@@ -560,8 +596,9 @@ def _write_summaries(logs_dir: Path, items: list[WorkItem], arms: list[tuple[str
             )
         by_run.setdefault(name, {})[setting] = summary
         if pairs_passed is not None:
-            percentiles = " ".join(f"{key}={times[key]:.2f}s" if times[key] is not None else f"{key}=n/a"
-                                   for key in ("p50", "p90", "p95", "p99"))
+            percentiles = " ".join(
+                f"{key}={times[key]:.2f}s" if times[key] is not None else f"{key}=n/a" for key in ("p50", "p90", "p95", "p99")
+            )
             print(f"  {setting} completion time (n={times['n']}): {percentiles}")
             print(f"  {setting} total worker cost: ${cost:.6f}")
             if agent := summary.get("agent_coordinator"):
@@ -601,13 +638,20 @@ def main() -> None:
     agent_defaults = AgentCoordinatorConfig()
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=None, help="cap number of pairs (default: no limit)")
-    ap.add_argument("--subset", default="flash",
-                    help="CooperBench subset to load when --pairs is not given (default: flash; use 'all' for all 652 pairs)")
+    ap.add_argument(
+        "--subset",
+        default="flash",
+        help="CooperBench subset to load when --pairs is not given (default: flash; use 'all' for all 652 pairs)",
+    )
     ap.add_argument("--pairs", nargs="*", default=None, help="repo:task:f1,f2 ...")
     ap.add_argument("--max-agents", type=int, default=3)
     ap.add_argument("--step-limit", type=int, default=30)
-    ap.add_argument("--context-policy", choices=("v0", "v1"), default="v0",
-                    help="worker context compaction: v0 (default) or v1 ante-style folding at 0.6 x --context-window")
+    ap.add_argument(
+        "--context-policy",
+        choices=("v0", "v1"),
+        default="v0",
+        help="worker context compaction: v0 (default) or v1 ante-style folding at 0.6 x --context-window",
+    )
     ap.add_argument("--context-window", type=int, default=None, help="worker model context window in tokens (required by v1)")
     ap.add_argument("--agent-time-limit", type=int, default=0, help="per-worker wall-clock seconds; 0 disables")
     ap.add_argument("--concurrency", type=int, default=1, help="pairs to run in parallel")
@@ -625,16 +669,25 @@ def main() -> None:
     ap.add_argument("--decompose", action="store_true", help="G1-3: planner cuts an independence-max subtask DAG, run parallel")
     ap.add_argument("--preserve-invariants", action="store_true", help="C1: agents publish regression checks; later agents keep them green")
     ap.add_argument("--git-share", action="store_true", help="TK-git: live shared git remote between parallel agents (coop+git cell)")
-    ap.add_argument("--team-roles", action="store_true",
-                    help="Complete-Team cell: lead/member roles + shared scratchpad volume;"
-                         " lead merges member patches and its tree is the submission")
+    ap.add_argument(
+        "--team-roles",
+        action="store_true",
+        help="Complete-Team cell: lead/member roles + shared scratchpad volume; lead merges member patches and its tree is the submission",
+    )
     coordinator_family = ap.add_mutually_exclusive_group()
-    coordinator_family.add_argument("--coordinator", action="store_true",
-                    help="tool-call coordinator: initial and ongoing coordination, messages and a read-only shared notebook")
-    coordinator_family.add_argument("--deterministic-coordinator", action="store_true",
-                                    help="monitor repeated commands, errors, and overlapping edits; requires --coop-tools --no-seed")
-    coordinator_family.add_argument("--agent-coordinator", action="store_true",
-                                    help="event-driven coordinator; requires --coop-tools --no-seed --git-share")
+    coordinator_family.add_argument(
+        "--coordinator",
+        action="store_true",
+        help="tool-call coordinator: initial and ongoing coordination, messages and a read-only shared notebook",
+    )
+    coordinator_family.add_argument(
+        "--deterministic-coordinator",
+        action="store_true",
+        help="monitor repeated commands, errors, and overlapping edits; requires --coop-tools --no-seed",
+    )
+    coordinator_family.add_argument(
+        "--agent-coordinator", action="store_true", help="event-driven coordinator; requires --coop-tools --no-seed --git-share"
+    )
     ap.add_argument("--agent-overrides-file", type=Path, help="agent-overrides/1 JSON settings; requires --agent-coordinator")
     ap.add_argument("--agent-gate", choices=("model", "rule", "random"), default="model", help="wake policy (default: model)")
     ap.add_argument("--agent-gate-model", help="decision model (model gate only)")
@@ -644,34 +697,77 @@ def main() -> None:
     ap.add_argument("--agent-gate-timeout", type=float, help="decision timeout in seconds (model gate only)")
     ap.add_argument("--agent-wake-budget", type=int, default=8, help="maximum wakes per pair (default: 8)")
     ap.add_argument("--agent-opening", choices=("draft", "none"), default="draft", help="opening plan policy (default: draft)")
-    ap.add_argument("--agent-coordinator-reasoning-effort", default=argparse.SUPPRESS,
-                    help=f'System-2 reasoning effort. "inherit" uses COOPER_REASONING_EFFORT (default: {agent_defaults.reasoning_effort})')
-    ap.add_argument("--agent-coordinator-max-retries", type=int, default=agent_defaults.max_retries,
-                    help="maximum System-2 transport retries per request (default: %(default)s)")
-    ap.add_argument("--agent-coordinator-retry-delay", type=float, default=agent_defaults.retry_base_delay_s,
-                    help="initial System-2 retry delay in seconds (default: %(default)s)")
-    ap.add_argument("--agent-opening-max-tool-calls", type=int, default=agent_defaults.opening_max_tool_calls,
-                    help="maximum tool calls in the opening (default: %(default)s)")
-    ap.add_argument("--agent-opening-time-limit", type=float, default=agent_defaults.opening_time_limit_s,
-                    help="opening deadline in seconds (default: %(default)s)")
-    ap.add_argument("--agent-opening-reserve", type=int, default=agent_defaults.opening_reserve,
-                    help="opening calls reserved for submit_plan (default: %(default)s)")
-    ap.add_argument("--agent-wake-max-tool-calls", type=int, default=agent_defaults.wake_max_tool_calls,
-                    help="maximum tool calls per wake (default: %(default)s)")
-    ap.add_argument("--agent-wake-time-limit", type=float, default=agent_defaults.wake_time_limit_s,
-                    help="deadline per wake in seconds (default: %(default)s)")
-    ap.add_argument("--agent-wake-reserve", type=int, default=agent_defaults.wake_reserve,
-                    help="wake calls reserved for send_message and end_wake (default: %(default)s)")
-    ap.add_argument("--agent-spec-check-time-limit", type=float, default=agent_defaults.spec_check_time_limit_s,
-                    help="spec-check deadline in seconds (default: %(default)s)")
+    ap.add_argument(
+        "--agent-coordinator-reasoning-effort",
+        default=argparse.SUPPRESS,
+        help=f'System-2 reasoning effort. "inherit" uses COOPER_REASONING_EFFORT (default: {agent_defaults.reasoning_effort})',
+    )
+    ap.add_argument(
+        "--agent-coordinator-max-retries",
+        type=int,
+        default=agent_defaults.max_retries,
+        help="maximum System-2 transport retries per request (default: %(default)s)",
+    )
+    ap.add_argument(
+        "--agent-coordinator-retry-delay",
+        type=float,
+        default=agent_defaults.retry_base_delay_s,
+        help="initial System-2 retry delay in seconds (default: %(default)s)",
+    )
+    ap.add_argument(
+        "--agent-opening-max-tool-calls",
+        type=int,
+        default=agent_defaults.opening_max_tool_calls,
+        help="maximum tool calls in the opening (default: %(default)s)",
+    )
+    ap.add_argument(
+        "--agent-opening-time-limit",
+        type=float,
+        default=agent_defaults.opening_time_limit_s,
+        help="opening deadline in seconds (default: %(default)s)",
+    )
+    ap.add_argument(
+        "--agent-opening-reserve",
+        type=int,
+        default=agent_defaults.opening_reserve,
+        help="opening calls reserved for submit_plan (default: %(default)s)",
+    )
+    ap.add_argument(
+        "--agent-wake-max-tool-calls",
+        type=int,
+        default=agent_defaults.wake_max_tool_calls,
+        help="maximum tool calls per wake (default: %(default)s)",
+    )
+    ap.add_argument(
+        "--agent-wake-time-limit",
+        type=float,
+        default=agent_defaults.wake_time_limit_s,
+        help="deadline per wake in seconds (default: %(default)s)",
+    )
+    ap.add_argument(
+        "--agent-wake-reserve",
+        type=int,
+        default=agent_defaults.wake_reserve,
+        help="wake calls reserved for send_message and end_wake (default: %(default)s)",
+    )
+    ap.add_argument(
+        "--agent-spec-check-time-limit",
+        type=float,
+        default=agent_defaults.spec_check_time_limit_s,
+        help="spec-check deadline in seconds (default: %(default)s)",
+    )
     ap.add_argument("--no-agent-spec-check", action="store_true", help="disable the coordinator's pre-submit spec check")
     ap.add_argument("--agent-random-match", help="matched agent_main run name under --log-dir (required for the random gate)")
     ap.add_argument("--agent-random-seed", type=int, default=0, help="matched schedule seed (default: 0)")
     ap.add_argument("--initial-plan-dir", type=Path, help="Reviewed plan/history checkpoint; start directly in implementation")
-    ap.add_argument("--no-implementation-coordinator", action="store_true",
-                    help="skip coordinator model decisions during implementation; keep planning, group chat and notebook delivery")
-    ap.add_argument("--no-coordinator-notebook", action="store_true",
-                    help="keep the same coordinator policy and messages, with no notebook or mount")
+    ap.add_argument(
+        "--no-implementation-coordinator",
+        action="store_true",
+        help="skip coordinator model decisions during implementation; keep planning, group chat and notebook delivery",
+    )
+    ap.add_argument(
+        "--no-coordinator-notebook", action="store_true", help="keep the same coordinator policy and messages, with no notebook or mount"
+    )
     ap.add_argument("--planning-step-limit", type=int, default=200)
     ap.add_argument("--planning-time-limit", type=int, default=600)
     ap.add_argument("--worker-reminder-interval", type=int, default=10, help="remind every N worker decisions; 0 disables")
@@ -680,42 +776,68 @@ def main() -> None:
     ap.add_argument("--focused-repair", action="store_true", help="R2: harness gathers merge-damage evidence into the repair brief")
     ap.add_argument("--repair-time", type=int, default=0, help="TK9f: wall-clock cap (s) for the repair agent; 0 = uncapped")
     ap.add_argument("--apply-merge", action="store_true", help="TK8: pure apply-chain merge (Q5 base) instead of 3-way-first")
-    ap.add_argument("--claim-mode", action="store_true",
-                    help="TK6: shared objective + unclaimed board tasks; agents self-partition via task_claim")
+    ap.add_argument(
+        "--claim-mode", action="store_true", help="TK6: shared objective + unclaimed board tasks; agents self-partition via task_claim"
+    )
     ap.add_argument("--allow-spawn", action="store_true", help="TK7: spawn_helper tool (helper cap = max-agents minus seed agents)")
     ap.add_argument("--agents", type=int, default=2, help="claim-mode seed agent count")
     ap.add_argument("--task-board", action="store_true", help="TK4: shared task-board tools with fair billing + status protocol")
     ap.add_argument("--wait-protocol", action="store_true", help="TK5: blocking send_message wait:true, fairly billed")
-    ap.add_argument("--tool-protocol", action="store_true",
-                    help="TK3: fairly-advertised send_message (system-prompt billing + first-action protocol);"
-                         " usage stays the model's choice")
+    ap.add_argument(
+        "--tool-protocol",
+        action="store_true",
+        help="TK3: fairly-advertised send_message (system-prompt billing + first-action protocol); usage stays the model's choice",
+    )
     ap.add_argument("--behavioral-gate", action="store_true", help="Q10: repair-trigger = syntax + published checks + fail-fast repo tests")
-    ap.add_argument("--contract-first", action="store_true",
-                    help="TK1/Q6: planner writes the shared interface contract; injected into all briefs")
+    ap.add_argument(
+        "--contract-first", action="store_true", help="TK1/Q6: planner writes the shared interface contract; injected into all briefs"
+    )
     ap.add_argument("--live-awareness", action="store_true", help="Legacy compatibility flag; dirty-file [team] hints have been removed")
     ap.add_argument("--repair-steps", type=int, default=25, help="step cap for the Q5 merge-repair agent")
-    ap.add_argument("--repair-integrator", action="store_true",
-                    help="Q5: health-gate the no-seed merge; run one repair agent only when broken")
-    ap.add_argument("--completion-gate", action="store_true",
-                    help="Reject each agent's finish until verification.validate() passes in the agent's own container "
-                         "(equivalent to ProgramBench --completion-gate; up to 3 rejections per agent)")
-    ap.add_argument("--verification-js-build", action="store_true",
-                    help="enable offline JS/TS discovery in the completion gate")
-    ap.add_argument("--presub-merge", action="store_true",
-                    help="Before finishing, each agent merges all teammate branches and the completion gate checks the "
-                         "merged tree; integration then selects the best member patch instead of re-merging "
-                         "(equivalent to ProgramBench --presub-merge; requires --git-share)")
-    ap.add_argument("--repair-attempts", type=int, default=1,
-                    help="Maximum sequential repair passes on the merged tree (stops early once healthy); "
-                         "equivalent to ProgramBench's up-to-2-repair-agents loop (default 1)")
-    ap.add_argument("--coop-tools", action="store_true",
-                    help="Q4: concurrent agents + bus send_message tool (CooperBench team-harness shape); use with --no-seed")
-    ap.add_argument("--diversity-temp", type=float, default=None,
-                    help="Q3: sample best-of-N attempts >1 at this temperature (attempt 1 stays pinned)")
-    ap.add_argument("--select", choices=["judge", "mechanical"], default="judge",
-                    help="best-of-N selector: LLM judge (T6) or mechanical health+repo-tests (Q2)")
-    ap.add_argument("--do-no-harm", action="store_true",
-                    help="Q1: discard an agent's delta if it broke a previously-healthy tree (compile/AST gate)")
+    ap.add_argument(
+        "--repair-integrator", action="store_true", help="Q5: health-gate the no-seed merge; run one repair agent only when broken"
+    )
+    ap.add_argument(
+        "--completion-gate",
+        action="store_true",
+        help="Reject each agent's finish until verification.validate() passes in the agent's own container "
+        "(equivalent to ProgramBench --completion-gate; up to 3 rejections per agent)",
+    )
+    ap.add_argument("--verification-js-build", action="store_true", help="enable offline JS/TS discovery in the completion gate")
+    ap.add_argument(
+        "--presub-merge",
+        action="store_true",
+        help="Before finishing, each agent merges all teammate branches and the completion gate checks the "
+        "merged tree; integration then selects the best member patch instead of re-merging "
+        "(equivalent to ProgramBench --presub-merge; requires --git-share)",
+    )
+    ap.add_argument(
+        "--presub-merge-policy", choices=["v0", "v1"], default=None, help="pre-submission merge policy (requires --presub-merge)"
+    )
+    ap.add_argument(
+        "--repair-attempts",
+        type=int,
+        default=1,
+        help="Maximum sequential repair passes on the merged tree (stops early once healthy); "
+        "equivalent to ProgramBench's up-to-2-repair-agents loop (default 1)",
+    )
+    ap.add_argument(
+        "--coop-tools",
+        action="store_true",
+        help="Q4: concurrent agents + bus send_message tool (CooperBench team-harness shape); use with --no-seed",
+    )
+    ap.add_argument(
+        "--diversity-temp", type=float, default=None, help="Q3: sample best-of-N attempts >1 at this temperature (attempt 1 stays pinned)"
+    )
+    ap.add_argument(
+        "--select",
+        choices=["judge", "mechanical"],
+        default="judge",
+        help="best-of-N selector: LLM judge (T6) or mechanical health+repo-tests (Q2)",
+    )
+    ap.add_argument(
+        "--do-no-harm", action="store_true", help="Q1: discard an agent's delta if it broke a previously-healthy tree (compile/AST gate)"
+    )
     ap.add_argument("--adaptive", action="store_true", help="runtime topology: parallel, fall back to sequential on merge conflict")
     ap.add_argument("--team-only", action="store_true", help="skip the solo arm (reuse an existing solo baseline)")
     ap.add_argument("--log-dir", default="logs")
@@ -728,22 +850,47 @@ def main() -> None:
     ap.add_argument("--persist-worker-patches", action="store_true", help="save each worker patch and merge state")
     ap.add_argument("--capture-merged-state", action="store_true", help="capture the merged tree and stop before evaluation")
     ap.add_argument("--checkpoint-repair", action="store_true", help="save worker and repair filesystems and full I/O for replay")
-    ap.add_argument("--stop-after-repair-checkpoint", action="store_true",
-                    help="stop after before-integrator1 is saved, without repair inference or official evaluation")
-    ap.add_argument("--only-first-repair-checkpoint", action="store_true",
-                    help="omit every checkpoint except before-integrator1; requires --stop-after-repair-checkpoint")
-    ap.add_argument("--collect-source-conflicts", action="store_true",
-                    help="training collection only: also capture source conflict blocks despite a healthy gate")
+    ap.add_argument(
+        "--stop-after-repair-checkpoint",
+        action="store_true",
+        help="stop after before-integrator1 is saved, without repair inference or official evaluation",
+    )
+    ap.add_argument(
+        "--only-first-repair-checkpoint",
+        action="store_true",
+        help="omit every checkpoint except before-integrator1; requires --stop-after-repair-checkpoint",
+    )
+    ap.add_argument(
+        "--collect-source-conflicts",
+        action="store_true",
+        help="training collection only: also capture source conflict blocks despite a healthy gate",
+    )
     ap.add_argument("--skip-eval", action="store_true", help="write generation artifacts without scoring")
     args = ap.parse_args()
+    if args.presub_merge_policy is not None and not args.presub_merge:
+        ap.error("--presub-merge-policy requires --presub-merge")
+    args.presub_merge_policy = args.presub_merge_policy or "v0"
+    if args.presub_merge_policy == "v1" and (args.checkpoint_repair or args.capture_merged_state):
+        ap.error("--presub-merge-policy v1 excludes capture modes")
     if args.context_policy == "v1" and (args.context_window is None or args.context_window <= 0):
         ap.error("--context-policy v1 requires a positive --context-window")
     if args.persist_worker_patches and (not args.team_only or args.solo_only or not args.no_seed or args.capture_merged_state):
         ap.error("--persist-worker-patches requires --team-only --no-seed and excludes --capture-merged-state")
     if args.capture_merged_state:
-        if (not args.team_only or args.solo_only or not args.no_seed or not args.record_trajectory or args.repair_integrator
-            or args.focused_repair or args.verify_fix or args.completeness_review or args.checkpoint_repair
-            or args.stop_after_repair_checkpoint or args.only_first_repair_checkpoint or args.collect_source_conflicts):
+        if (
+            not args.team_only
+            or args.solo_only
+            or not args.no_seed
+            or not args.record_trajectory
+            or args.repair_integrator
+            or args.focused_repair
+            or args.verify_fix
+            or args.completeness_review
+            or args.checkpoint_repair
+            or args.stop_after_repair_checkpoint
+            or args.only_first_repair_checkpoint
+            or args.collect_source_conflicts
+        ):
             ap.error("--capture-merged-state requires a no-seed team, --record-trajectory, and excludes repair flags")
         args.skip_eval = True
     if args.collect_source_conflicts and not args.stop_after_repair_checkpoint:
@@ -761,8 +908,11 @@ def main() -> None:
     agent_config = None
     agent_overrides_sha256 = None
     decision_model_options = dict(
-        model=args.agent_gate_model, base_url=args.agent_gate_base_url, api_key_env=args.agent_gate_api_key_env,
-        wake_threshold=args.agent_gate_threshold, timeout_s=args.agent_gate_timeout,
+        model=args.agent_gate_model,
+        base_url=args.agent_gate_base_url,
+        api_key_env=args.agent_gate_api_key_env,
+        wake_threshold=args.agent_gate_threshold,
+        timeout_s=args.agent_gate_timeout,
     )
     effort = getattr(args, "agent_coordinator_reasoning_effort", agent_defaults.reasoning_effort)
     coordinator_options = dict(
@@ -781,8 +931,15 @@ def main() -> None:
         if not (args.coop_tools and args.no_seed and args.git_share) or args.solo_only:
             ap.error("--agent-coordinator requires a team with --coop-tools, --no-seed, and --git-share")
         if (
-            args.team_roles or args.adaptive or args.decompose or args.best_of_n != 1 or args.contract_first
-            or args.allow_spawn or args.task_board or args.claim_mode or args.wait_protocol
+            args.team_roles
+            or args.adaptive
+            or args.decompose
+            or args.best_of_n != 1
+            or args.contract_first
+            or args.allow_spawn
+            or args.task_board
+            or args.claim_mode
+            or args.wait_protocol
         ):
             ap.error(
                 "--agent-coordinator excludes --team-roles, --adaptive, --decompose, --best-of-n other than 1, "
@@ -791,10 +948,16 @@ def main() -> None:
         if args.agent_wake_budget < 0:
             ap.error("--agent-wake-budget must be nonnegative")
         gate = GateConfig(
-            policy=args.agent_gate, wake_budget=args.agent_wake_budget, random_seed=args.agent_random_seed, **decision_model_options,
+            policy=args.agent_gate,
+            wake_budget=args.agent_wake_budget,
+            random_seed=args.agent_random_seed,
+            **decision_model_options,
         )
         agent_config = AgentCoordinatorConfig(
-            gate=gate, opening=args.agent_opening, spec_check=not args.no_agent_spec_check, **coordinator_options,
+            gate=gate,
+            opening=args.agent_opening,
+            spec_check=not args.no_agent_spec_check,
+            **coordinator_options,
         )
         try:
             if args.agent_overrides_file is None:
@@ -804,10 +967,10 @@ def main() -> None:
                 overrides, agent_overrides_sha256 = load_overrides(args.agent_overrides_file)
                 gate_defaults = GateConfig(policy=args.agent_gate)
                 cli_explicit = {
-                    field: flag for field, flag in _OVERRIDE_GATE_FLAGS.items()
-                    if getattr(gate, field) != getattr(gate_defaults, field)
+                    field: flag for field, flag in _OVERRIDE_GATE_FLAGS.items() if getattr(gate, field) != getattr(gate_defaults, field)
                 } | {
-                    field: flag for field, flag in _OVERRIDE_SYSTEM2_FLAGS.items()
+                    field: flag
+                    for field, flag in _OVERRIDE_SYSTEM2_FLAGS.items()
                     if coordinator_options[field] != getattr(agent_defaults, field)
                 }
                 agent_config = apply_overrides(gate, agent_config, overrides, cli_explicit)
@@ -816,9 +979,13 @@ def main() -> None:
         if args.agent_gate == "random" and not args.agent_random_match:
             ap.error("random gate requires a matched agent_main result (--agent-random-match)")
     elif (
-        args.agent_gate != "model" or any(value is not None for value in decision_model_options.values())
-        or args.agent_wake_budget != 8 or args.agent_opening != "draft" or args.no_agent_spec_check
-        or args.agent_random_match is not None or args.agent_random_seed != 0
+        args.agent_gate != "model"
+        or any(value is not None for value in decision_model_options.values())
+        or args.agent_wake_budget != 8
+        or args.agent_opening != "draft"
+        or args.no_agent_spec_check
+        or args.agent_random_match is not None
+        or args.agent_random_seed != 0
         or args.agent_overrides_file is not None
         or hasattr(args, "agent_coordinator_reasoning_effort")
         or any(value != getattr(agent_defaults, name) for name, value in coordinator_options.items())
@@ -861,8 +1028,10 @@ def main() -> None:
         for item in items:
             pair = f"{item.repo}:{item.task_id}:{','.join(map(str, sorted(item.features)))}"
             plan = InitialPlan.load(initial_plan_path(args.initial_plan_dir, pair), expected_pair=pair)
-            roster = [Assignment(agent_id=f"agent{i+1}", role="member", feature_id=f, task=read_feature(item.repo, item.task_id, f))
-                      for i, f in enumerate(sorted(item.features))]
+            roster = [
+                Assignment(agent_id=f"agent{i + 1}", role="member", feature_id=f, task=read_feature(item.repo, item.task_id, f))
+                for i, f in enumerate(sorted(item.features))
+            ]
             plan.validate_assignments(item.repo, item.task_id, roster)
 
     logs_dir = Path(args.log_dir).resolve()
@@ -894,9 +1063,15 @@ def main() -> None:
             return (item, s, t, 0.0)
         try:
             if not args.team_only and not solo_skip:
-                s = run_solo(item, run_name=args.solo_name, logs_dir=logs_dir, step_limit=args.step_limit,
-                             agent_time_limit=args.agent_time_limit or None,
-                             context_policy=args.context_policy, context_window=args.context_window)
+                s = run_solo(
+                    item,
+                    run_name=args.solo_name,
+                    logs_dir=logs_dir,
+                    step_limit=args.step_limit,
+                    agent_time_limit=args.agent_time_limit or None,
+                    context_policy=args.context_policy,
+                    context_window=args.context_window,
+                )
             if not args.solo_only and not team_skip:
                 t = run_team(
                     item,
@@ -955,6 +1130,7 @@ def main() -> None:
                     completion_gate=args.completion_gate,
                     verification_js_build=args.verification_js_build,
                     presub_merge=args.presub_merge,
+                    presub_merge_policy=args.presub_merge_policy,
                     repair_attempts=args.repair_attempts,
                     record_trajectory=args.record_trajectory,
                     checkpoint_repair=args.checkpoint_repair,
@@ -986,20 +1162,23 @@ def main() -> None:
         raise RuntimeError(f"Incomplete generation: {len(rows)}/{len(items)} pairs completed")
     if args.skip_eval:
         print("generation complete; official evaluation not run")
-        _write_summaries(logs_dir, items, [
-            (setting, name, None, None)
-            for enabled, setting, name in (
-                (not args.team_only, "solo", args.solo_name), (not args.solo_only, "team", args.team_name)
-            )
-            if enabled
-        ])
+        _write_summaries(
+            logs_dir,
+            items,
+            [
+                (setting, name, None, None)
+                for enabled, setting, name in ((not args.team_only, "solo", args.solo_name), (not args.solo_only, "team", args.team_name))
+                if enabled
+            ],
+        )
         return
 
     print("\nscoring with CooperBench (this builds/pulls images + runs tests)...")
     for enabled, name in ((not args.team_only, args.solo_name), (not args.solo_only, args.team_name)):
         if enabled:
-            evaluation = run_eval(name, logs_dir=logs_dir, backend=os.getenv("COOPER_RUNTIME", "docker"),
-                                  force=True, concurrency=args.eval_concurrency)
+            evaluation = run_eval(
+                name, logs_dir=logs_dir, backend=os.getenv("COOPER_RUNTIME", "docker"), force=True, concurrency=args.eval_concurrency
+            )
             print(evaluation.stdout or "", flush=True)
             print(evaluation.stderr or "", flush=True)
             evaluation.check_returncode()
@@ -1021,14 +1200,18 @@ def main() -> None:
     print(f"\n  pass-rate:  solo {solo_pass}/{n}   team {team_pass}/{n}")
     print(f"  features :  solo {solo_feats}/{2 * n}   team {team_feats}/{2 * n}")
     print(f"  avg time :  solo {sum(r[1]['duration'] for r in rows) / n:.0f}s   team {sum(r[2]['duration'] for r in rows) / n:.0f}s")
-    _write_summaries(logs_dir, items, [
-        (setting, name, passed, features)
-        for enabled, setting, name, passed, features in (
-            (not args.team_only, "solo", args.solo_name, solo_pass, solo_feats),
-            (not args.solo_only, "team", args.team_name, team_pass, team_feats),
-        )
-        if enabled
-    ])
+    _write_summaries(
+        logs_dir,
+        items,
+        [
+            (setting, name, passed, features)
+            for enabled, setting, name, passed, features in (
+                (not args.team_only, "solo", args.solo_name, solo_pass, solo_feats),
+                (not args.solo_only, "team", args.team_name, team_pass, team_feats),
+            )
+            if enabled
+        ],
+    )
 
 
 if __name__ == "__main__":

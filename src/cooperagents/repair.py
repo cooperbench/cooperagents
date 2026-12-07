@@ -60,7 +60,8 @@ def describe_gate(gate: Callable[[Environment], str | None] | None) -> dict[str,
 
 def validate_capture_spec(spec: TeamSpec, bus: TeamBus | None = None) -> None:
     if (
-        not spec.shared_workspace
+        spec.presub_merge_policy == "v1"
+        or not spec.shared_workspace
         or not spec.coop_tools
         or spec.seed_prior
         or spec.worker != "mini_swe"
@@ -206,9 +207,7 @@ class RepairInput(BaseModel):
         if model.litellm_model_registry is not None or model.multimodal_regex or model.set_cache_control is not None:
             raise ValueError("Unsupported repair model formatting configuration")
         safe_generation(model.model_kwargs)
-        if self.tools != [BASH_TOOL, SEND_MESSAGE_TOOL] and not (
-            self.capture_profile == "merged_state_v1" and self.tools == [BASH_TOOL]
-        ):
+        if self.tools != [BASH_TOOL, SEND_MESSAGE_TOOL] and not (self.capture_profile == "merged_state_v1" and self.tools == [BASH_TOOL]):
             raise ValueError("Repair requires the exact bash/send_message tool schemas")
         if [m.role for m in self.initial_messages] != ["system", "user"]:
             raise ValueError("Repair requires the initial system/user pair")
@@ -309,6 +308,7 @@ def load_repair_input_metadata(checkpoint: Path, *, expected_manifest_sha256: st
     publication authentication before model actions. This is not a ready receipt.
     """
     from cooperagents.checkpoint_metadata import checkpoint_metadata
+
     state = checkpoint_metadata(checkpoint, expected_manifest_sha256=expected_manifest_sha256)
     return _repair_input_document(checkpoint, state, None)
 
@@ -374,12 +374,14 @@ def run_repair_checkpoint(
     restore_requested = time.monotonic()
     if published is None and json.loads((checkpoint / "manifest.json").read_bytes()).get("version") == 3:
         from cooperagents.published import captured_publication
+
         if purpose not in {"difficulty", "training"}:
             raise ValueError("Direct V3 capture requires explicit difficulty or training purpose")
         published = captured_publication(checkpoint)
         checkpoint = Path(published.publication.path) / "checkpoint"
     if published is not None:
         from cooperagents.published_restore import validate_checkpoint
+
         if repair_input is not None:
             raise ValueError("Published repair requires its embedded authenticated repair input")
         validate_checkpoint(published, checkpoint, purpose)
@@ -408,9 +410,17 @@ def run_repair_checkpoint(
         env = ApptainerEnv.from_checkpoint(checkpoint, scratch=scratch, **({"base_image": base_image} if base_image is not None else {}))
     else:
         from cooperagents.published_restore import restore_environment
-        env = restore_environment(published, checkpoint, scratch=scratch, base_image=base_image,
-                                  image_base=image_base, requested=restore_requested, purpose=purpose,
-                                  **({"runtime_cache": runtime_cache} if runtime_cache is not None else {}))
+
+        env = restore_environment(
+            published,
+            checkpoint,
+            scratch=scratch,
+            base_image=base_image,
+            image_base=image_base,
+            requested=restore_requested,
+            purpose=purpose,
+            **({"runtime_cache": runtime_cache} if runtime_cache is not None else {}),
+        )
     seeds = {}
     checks = []
     started = time.monotonic()

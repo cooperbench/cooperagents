@@ -8,7 +8,7 @@ without importing each other.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 
 @dataclass
@@ -336,6 +336,7 @@ class TeamSpec:
     """Monitor workers for repeated commands, errors, and overlapping edits."""
 
     agent_coordinator: bool = False
+    presub_merge_policy: Literal["v0", "v1"] = "v0"
 
     def __post_init__(self) -> None:
         if sum((self.coordinator, self.deterministic_coordinator, self.agent_coordinator)) > 1:

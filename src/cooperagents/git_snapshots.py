@@ -242,6 +242,25 @@ class GitShareSync:
         with self._evidence_lock:
             self._evidence = GitEvidence(self._base_sha, dict(self._published), dict(self._errors), pairs)
 
+    def publish_now(self, aid: str) -> str:
+        """Synchronously publish a worker's final tree, including untracked files."""
+        env = self._envs[aid]
+        with self._locks[aid]:
+            captured_at = datetime.now(UTC).isoformat()
+            ref = shlex.quote(f"refs/heads/{aid}")
+            result = env.execute(
+                "git add -A || exit 1; C=$(git stash create) || exit 1; "
+                'if [ -z "$C" ]; then C=$(git rev-parse HEAD) || exit 1; fi; '
+                f'git push -q -f shared "$C":{ref} || exit 2; printf "%s\n" "$C"',
+                timeout=60,
+            )
+            if result.exit_code:
+                raise RuntimeError(f"Final snapshot publication failed for {aid}")
+            sha = _sha(result.stdout)
+            self._published[aid] = Snapshot(sha, captured_at, datetime.now(UTC).isoformat())
+            self._errors.pop(aid, None)
+            return sha
+
     def publish_cycle(self) -> None:
         for aid, env in list(self._envs.items()):
             if self._stop.is_set():
