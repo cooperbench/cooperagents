@@ -409,6 +409,9 @@ def run_mini_swe_agent(
     repair_input: RepairInput | None = None,
     completion: CompletionBinding | None = None,
     on_start: Callable[[DefaultAgent], None] | None = None,
+    context_policy: str = "v0",
+    context_window: int | None = None,
+    compaction_summary_max_tokens: int = 16384,
 ) -> AgentResult:
     """Run one mini-swe DefaultAgent on the shared ``env``; return an AgentResult.
 
@@ -446,7 +449,9 @@ def run_mini_swe_agent(
     model.trace = trace
     if trace is not None:
         trace(
-            "agent_start", role=role, feature_id=feature_id, task=task, model=model_name, step_limit=step_limit, time_limit_s=time_limit_s
+            "agent_start", role=role, feature_id=feature_id, task=task, model=model_name, step_limit=step_limit, time_limit_s=time_limit_s,
+            context_policy=cfg.get("context_policy", "v0") if repair_input is not None else context_policy,
+            context_window=cfg.get("context_window") if repair_input is not None else context_window,
         )
     import time as _time  # noqa: E402 - also imported below; needed before first use
 
@@ -514,6 +519,9 @@ def run_mini_swe_agent(
         step_limit=step_limit,
         cost_limit=cost_limit,
         compaction_token_trigger=cfg.get("compaction_token_trigger", 28000),
+        context_policy=context_policy,
+        context_window=context_window,
+        compaction_summary_max_tokens=compaction_summary_max_tokens,
         comm=comm,
     )
     if repair_input is not None:

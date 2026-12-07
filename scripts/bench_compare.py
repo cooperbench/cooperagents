@@ -55,7 +55,8 @@ def _load_env(path: str | None = None) -> None:
 MODEL = os.getenv("AZURE_OPENAI_DEPLOYMENT", "gpt-5.5-hao")
 
 
-def run_solo(item: WorkItem, *, run_name: str, logs_dir: Path, step_limit: int, agent_time_limit: int | None = None) -> dict:
+def run_solo(item: WorkItem, *, run_name: str, logs_dir: Path, step_limit: int, agent_time_limit: int | None = None,
+             context_policy: str = "v0", context_window: int | None = None) -> dict:
     feats = sorted(item.features)
     objective = "\n\n---\n\n".join(f"## Feature {f}\n\n{read_feature(item.repo, item.task_id, f)}" for f in feats)
     run_id = uuid.uuid4().hex[:8]
@@ -73,9 +74,12 @@ def run_solo(item: WorkItem, *, run_name: str, logs_dir: Path, step_limit: int, 
         worker="mini_swe",
         model=MODEL,
     )
-    harness = UnifiedHarness(bus=InMemoryBus(run_id), step_limit=step_limit, command_timeout=300)
+    harness = UnifiedHarness(bus=InMemoryBus(run_id), step_limit=step_limit, command_timeout=300,
+                             context_policy=context_policy, context_window=context_window)
     img = image_name(item.repo, item.task_id)
     res = harness.run(spec, env_factory=lambda _id, _i=img: task_environment(_i))
+    if hasattr(res, "metrics"):
+        res.metrics.update(context_policy=context_policy, context_window=context_window)
     write_run_outputs(res, run_name=run_name, logs_dir=logs_dir, setting="solo", model=MODEL)
     return {"duration": res.duration_seconds, "steps": res.total_steps, "tokens": 0}
 
@@ -230,6 +234,8 @@ def run_team(
     logs_dir: Path,
     step_limit: int,
     max_agents: int,
+    context_policy: str = "v0",
+    context_window: int | None = None,
     agent_time_limit: int | None = None,
     verify_fix: bool = False,
     spec_fidelity: bool = False,
@@ -378,6 +384,8 @@ def run_team(
         bus=None if checkpoint_repair or capture_merged_state else InMemoryBus(run_id),
         step_limit=step_limit,
         command_timeout=300,
+        context_policy=context_policy,
+        context_window=context_window,
         coordinator_notebook_path=notebook_path,
         agent_coordinator_config=agent_coordinator_config,
         agent_overrides_sha256=agent_overrides_sha256,
@@ -451,6 +459,8 @@ def run_team(
             planning_step_limit=planning_step_limit,
             planning_time_limit_s=planning_time_limit,
             worker_reminder_interval=worker_reminder_interval,
+            context_policy=context_policy,
+            context_window=context_window,
         )
     try:
         worker_ids = {a.agent_id for a in assignments}
@@ -474,6 +484,8 @@ def run_team(
                 return env
 
             res = harness.run(spec, env_factory=make_env, selector=selector)
+            if hasattr(res, "metrics"):
+                res.metrics.update(context_policy=context_policy, context_window=context_window)
         if trajectory:
             trajectory.emit("harness", "pair_end", agents={k: {"status": v.status, "steps": v.steps} for k, v in res.seeds.items()})
     finally:
@@ -597,6 +609,8 @@ def main() -> None:
     ap.add_argument("--pairs", nargs="*", default=None, help="repo:task:f1,f2 ...")
     ap.add_argument("--max-agents", type=int, default=3)
     ap.add_argument("--step-limit", type=int, default=30)
+    ap.add_argument("--context-policy", choices=("v0", "v1"), default="v0")
+    ap.add_argument("--context-window", type=int)
     ap.add_argument("--agent-time-limit", type=int, default=0, help="per-worker wall-clock seconds; 0 disables")
     ap.add_argument("--concurrency", type=int, default=1, help="pairs to run in parallel")
     ap.add_argument("--eval-concurrency", type=int, default=4, help="parallel evals (lower under emulation)")
@@ -724,6 +738,8 @@ def main() -> None:
                     help="training collection only: also capture source conflict blocks despite a healthy gate")
     ap.add_argument("--skip-eval", action="store_true", help="write generation artifacts without scoring")
     args = ap.parse_args()
+    if args.context_policy == "v1" and (args.context_window is None or args.context_window <= 0):
+        ap.error("--context-policy v1 requires a positive --context-window")
     if args.persist_worker_patches and (not args.team_only or args.solo_only or not args.no_seed or args.capture_merged_state):
         ap.error("--persist-worker-patches requires --team-only --no-seed and excludes --capture-merged-state")
     if args.capture_merged_state:
@@ -881,13 +897,16 @@ def main() -> None:
         try:
             if not args.team_only and not solo_skip:
                 s = run_solo(item, run_name=args.solo_name, logs_dir=logs_dir, step_limit=args.step_limit,
-                             agent_time_limit=args.agent_time_limit or None)
+                             agent_time_limit=args.agent_time_limit or None,
+                             context_policy=args.context_policy, context_window=args.context_window)
             if not args.solo_only and not team_skip:
                 t = run_team(
                     item,
                     run_name=args.team_name,
                     logs_dir=logs_dir,
                     step_limit=args.step_limit,
+                    context_policy=args.context_policy,
+                    context_window=args.context_window,
                     agent_time_limit=args.agent_time_limit or None,
                     max_agents=args.max_agents,
                     verify_fix=args.verify_fix,

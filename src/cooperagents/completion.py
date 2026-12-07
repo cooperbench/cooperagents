@@ -153,12 +153,19 @@ class CompletionBinding:
 
     def complete(
         self, *, messages: object, tools: object, actor_id: str, call_id: int, trace: Callable[..., int] | None = None,
+        max_tokens: int | None = None,
     ) -> ModelResponse:
         summary = tools is None
+        settings = self.summary_settings if summary else self.action_settings
+        if max_tokens is not None:
+            if not summary:
+                raise ValueError("max_tokens override is only supported for summaries")
+            generation = {k: v for k, v in settings.generation.items() if k != "max_completion_tokens"}
+            settings = settings.model_copy(update={"generation": {**generation, "max_tokens": max_tokens}})
         request = MiniSweCompletionRequest.build(
             messages=messages,
             tools=tools,
-            settings=self.summary_settings if summary else self.action_settings,
+            settings=settings,
             actor_id=actor_id,
             call_id=call_id,
             purpose="summary" if summary else "action",

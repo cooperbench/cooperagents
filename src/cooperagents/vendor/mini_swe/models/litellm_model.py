@@ -155,6 +155,7 @@ class LitellmModel:
                 return self.completion.complete(
                     messages=messages, tools=kwargs.pop("_tools", self._tools),
                     actor_id=self.actor_id, call_id=self.completion_calls, trace=self.trace,
+                    **({"max_tokens": kwargs["max_tokens"]} if "max_tokens" in kwargs else {}),
                 )
             except Exception as exc:
                 # Do not let DefaultAgent's legacy context-error retries truncate
@@ -202,6 +203,8 @@ class LitellmModel:
         from cooperagents.trajectory import record_call
 
         merged = self.config.model_kwargs | kwargs
+        if "max_tokens" in kwargs and kwargs.get("_tools", self._tools) is None:
+            merged.pop("max_completion_tokens", None)
         if "max_tokens" in merged and "max_completion_tokens" in merged:
             raise ValueError("max_tokens and max_completion_tokens are mutually exclusive")
         tools = merged.pop("_tools", self._tools)  # _tools=None: plain call (summarizer)
@@ -377,7 +380,7 @@ class LitellmModel:
                 parts.append(f"[{role}]\n{content}\n")
         return "\n".join(parts)
 
-    def summarize_context(self, messages: list[dict], summary_prompt: str) -> dict:
+    def summarize_context(self, messages: list[dict], summary_prompt: str, *, max_tokens: int | None = None) -> dict:
         """Call the model to summarize conversation history for context compaction.
 
         The prior conversation is serialized into a single user message as a
@@ -398,12 +401,13 @@ class LitellmModel:
         # litellm.completion here can hang FOREVER on a dead pooled socket
         # (the httpx read timeout does not arm — observed as agents wedged
         # >50min inside compaction with no retry and no timeout).
+        options = {"max_tokens": max_tokens} if max_tokens is not None else {}
         if self.completion is not None:
-            response = self._query(summary_messages, _tools=None)
+            response = self._query(summary_messages, _tools=None, **options)
         else:
             for attempt in retry(logger=logger, abort_exceptions=self.abort_exceptions):
                 with attempt:
-                    response = self._query(summary_messages, _tools=None)
+                    response = self._query(summary_messages, _tools=None, **options)
         cost_output = self._calculate_cost(
             response, model=self.completion.summary_settings.model if self.completion else None
         )

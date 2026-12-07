@@ -2069,6 +2069,9 @@ class UnifiedHarness:
         step_limit: int = 40,
         cost_limit: float = 5.0,
         command_timeout: int = 60,
+        context_policy: str = "v0",
+        context_window: int | None = None,
+        compaction_summary_max_tokens: int = 16384,
         quiet: bool = True,
         on_event: Callable[[str], None] | None = None,
         trajectory=None,
@@ -2164,6 +2167,9 @@ class UnifiedHarness:
         self.step_limit = step_limit
         self.cost_limit = cost_limit
         self.command_timeout = command_timeout
+        self.context_policy = context_policy
+        self.context_window = context_window
+        self.compaction_summary_max_tokens = compaction_summary_max_tokens
         self.quiet = quiet
         self._on_event = on_event
 
@@ -2253,6 +2259,9 @@ class UnifiedHarness:
                     cost_limit=self.cost_limit,
                     feature_id=feature_id,
                     command_timeout=self.command_timeout,
+                    context_policy=self.context_policy,
+                    context_window=self.context_window,
+                    compaction_summary_max_tokens=self.compaction_summary_max_tokens,
                     guard_git=spec.guard_git,
                     temperature=spec.temperature,
                     comm=BusComm(bus, agent_id, group=monitor if monitor is not None and monitor.coordination_mode != "direct" else None)
@@ -3025,6 +3034,9 @@ class UnifiedHarness:
                 cost_limit=self.cost_limit,
                 feature_id=feature_id,
                 command_timeout=self.command_timeout,
+                context_policy=self.context_policy,
+                context_window=self.context_window,
+                compaction_summary_max_tokens=self.compaction_summary_max_tokens,
                 guard_git=spec.guard_git,
                 temperature=spec.temperature,
                 completion=self.repair_completion if role == "integrator" else None,
@@ -3546,6 +3558,7 @@ class UnifiedHarness:
                 only_first_repair_checkpoint=self.only_first_repair_checkpoint,
                 collect_source_conflicts=self.collect_source_conflicts,
                 cost_limit=self.cost_limit, command_timeout=self.command_timeout,
+                context_policy=self.context_policy, context_window=self.context_window,
                 coordination_variant=self.coordination_variant,
                 coordinator_implementation_enabled=self.coordinator_implementation_enabled,
             ), indent=2))
