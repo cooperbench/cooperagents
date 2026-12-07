@@ -151,6 +151,11 @@ class MiniSweEnvAdapter:
                     )
                     output["returncode"] = 1
                     return
+            if self._completion_gate is not None and self._gate_rejections >= self._gate_max_rejections:
+                from cooperagents.presub_merge import PresubMergeGate
+
+                if isinstance(self._completion_gate, PresubMergeGate):
+                    self._completion_gate.forced(self._env)
             submission = "".join(lines[1:])
             raise Submitted({"role": "exit", "content": submission, "extra": {"exit_status": "Submitted", "submission": submission}})
 
@@ -162,25 +167,53 @@ class MiniSweEnvAdapter:
 
 
 _TASK_TOOLS = [
-    {"type": "function", "function": {
-        "name": "task_create", "description": "Post a shared task to the team board (visible to teammates)",
-        "parameters": {"type": "object", "properties": {
-            "title": {"type": "string", "description": "Short task title"},
-            "note": {"type": "string", "description": "Optional detail"},
-        }, "required": ["title"]}}},
-    {"type": "function", "function": {
-        "name": "task_update", "description": "Update a board task's status so teammates see your progress",
-        "parameters": {"type": "object", "properties": {
-            "task_id": {"type": "string"},
-            "status": {"type": "string", "description": "open | doing | done"},
-            "note": {"type": "string"},
-        }, "required": ["task_id", "status"]}}},
-    {"type": "function", "function": {
-        "name": "task_list", "description": "List the shared team board (yours and teammates' tasks with status)",
-        "parameters": {"type": "object", "properties": {}}}},
-    {"type": "function", "function": {
-        "name": "task_claim", "description": "Claim an unclaimed board task so you own it (first claimer wins)",
-        "parameters": {"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]}}},
+    {
+        "type": "function",
+        "function": {
+            "name": "task_create",
+            "description": "Post a shared task to the team board (visible to teammates)",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Short task title"},
+                    "note": {"type": "string", "description": "Optional detail"},
+                },
+                "required": ["title"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "task_update",
+            "description": "Update a board task's status so teammates see your progress",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string"},
+                    "status": {"type": "string", "description": "open | doing | done"},
+                    "note": {"type": "string"},
+                },
+                "required": ["task_id", "status"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "task_list",
+            "description": "List the shared team board (yours and teammates' tasks with status)",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "task_claim",
+            "description": "Claim an unclaimed board task so you own it (first claimer wins)",
+            "parameters": {"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]},
+        },
+    },
 ]
 
 SPAWN_TOOL = {
@@ -222,7 +255,7 @@ _TASK_BOARD_SYSTEM = (
 )
 
 _WAIT_SYSTEM = (
-    "\n\nsend_message accepts \"wait\": true — the call blocks up to 60s and the "
+    '\n\nsend_message accepts "wait": true — the call blocks up to 60s and the '
     "teammate's reply comes back in the same tool output. Use it when you need "
     "an answer (e.g. an agreed name) BEFORE you can proceed."
 )
@@ -240,23 +273,30 @@ class TaskBoard:
 
     def _claim(self, action: dict) -> dict:
         ok = self._bus.claim_task(str(action.get("task_id", "")), by=self._id)
-        return {"output": "claimed — it is yours" if ok else "already taken — pick another (task_list)",
-                "returncode": 0 if ok else 1, "exception_info": ""}
+        return {
+            "output": "claimed — it is yours" if ok else "already taken — pick another (task_list)",
+            "returncode": 0 if ok else 1,
+            "exception_info": "",
+        }
 
     def _create(self, action: dict) -> dict:
         tid = self._bus.create_task(title=str(action.get("title", ""))[:200], created_by=self._id, owner=self._id)
         return {"output": f"task {tid} created on the board", "returncode": 0, "exception_info": ""}
 
     def _update(self, action: dict) -> dict:
-        self._bus.update_task(str(action.get("task_id", "")), by=self._id,
-                              status=str(action.get("status", "")) or None, note=str(action.get("note", "")) or None)
+        self._bus.update_task(
+            str(action.get("task_id", "")),
+            by=self._id,
+            status=str(action.get("status", "")) or None,
+            note=str(action.get("note", "")) or None,
+        )
         return {"output": "task updated", "returncode": 0, "exception_info": ""}
 
     def _list(self, action: dict) -> dict:
         rows = self._bus.list_tasks()
         if not rows:
             return {"output": "(board empty)", "returncode": 0, "exception_info": ""}
-        lines = [f"[{t.get('id')}] {t.get('status','open')} · {t.get('owner') or 'unclaimed'} · {t.get('title','')}" for t in rows]
+        lines = [f"[{t.get('id')}] {t.get('status', 'open')} · {t.get('owner') or 'unclaimed'} · {t.get('title', '')}" for t in rows]
         return {"output": "\n".join(lines), "returncode": 0, "exception_info": ""}
 
 
@@ -285,8 +325,9 @@ class BusComm:
         if self.trace is not None:
             for message in messages:
                 content = message["content"]
-                self.trace("message_delivered", sender=message["from"], content=content,
-                           bytes=len(content.encode("utf-8")), step=self.step() + 1)
+                self.trace(
+                    "message_delivered", sender=message["from"], content=content, bytes=len(content.encode("utf-8")), step=self.step() + 1
+                )
         return messages
 
     def send_and_wait(self, recipient: str, content: str, timeout: int = 60) -> list[dict]:
@@ -334,8 +375,7 @@ def build_model(
     # Slower endpoints (e.g. 27B thinking mode, ~50-250 tok/s per stream) need
     # a larger value or long generations die in timeout-retry storms; keep it
     # below COOPER_HARD_TIMEOUT_S so litellm times out before the hard kill.
-    model_kwargs.setdefault(
-        "timeout", int(os.getenv("COOPER_LLM_TIMEOUT_S", "180")))
+    model_kwargs.setdefault("timeout", int(os.getenv("COOPER_LLM_TIMEOUT_S", "180")))
     # COOPER_CONN_CLOSE=1: one connection per request. Cloud LBs silently
     # drop idle NAT entries (~10 min); with thinking-mode gaps longer than
     # that, pooled keep-alive sockets die between calls and the next call
@@ -448,8 +488,15 @@ def run_mini_swe_agent(
     model.trace = trace
     if trace is not None:
         trace(
-            "agent_start", role=role, feature_id=feature_id, task=task, model=model_name, step_limit=step_limit, time_limit_s=time_limit_s,
-            context_policy=context_policy, context_window=context_window,
+            "agent_start",
+            role=role,
+            feature_id=feature_id,
+            task=task,
+            model=model_name,
+            step_limit=step_limit,
+            time_limit_s=time_limit_s,
+            context_policy=context_policy,
+            context_window=context_window,
         )
     import time as _time  # noqa: E402 - also imported below; needed before first use
 
@@ -474,7 +521,7 @@ def run_mini_swe_agent(
         if (tool_protocol or monitor is not None) and comm is not None:
             system_template = system_template + (HUMAN_PLANNING_CHAT if planning else _SEND_MESSAGE_SYSTEM)
         if monitor is not None:
-            system_template += (monitor.worker_instructions(planning=planning) if human_phase else monitor.worker_instructions())
+            system_template += monitor.worker_instructions(planning=planning) if human_phase else monitor.worker_instructions()
             system_template += (
                 '\nThe coordinator is also a valid send_message recipient: {"recipient":"coordinator","content":"..."}. '
                 "Report proposed edit regions, interface agreements, blockers and verification results without waiting for a reply."
@@ -506,7 +553,8 @@ def run_mini_swe_agent(
             completion_gate=completion_gate,
             submission_guard=(
                 (lambda executed: monitor.submission_error(agent_id, executed=executed))
-                if monitor is not None and monitor._planning else None
+                if monitor is not None and monitor._planning
+                else None
             ),
             trace=trace,
         ),
@@ -628,8 +676,11 @@ def run_mini_swe_agent(
             on_start=started,
         )
         status = (
-            "planned" if exit_extra.get("exit_status") == "PlanningComplete"
-            else "submitted" if exit_extra.get("exit_status") == "Submitted" else "limit"
+            "planned"
+            if exit_extra.get("exit_status") == "PlanningComplete"
+            else "submitted"
+            if exit_extra.get("exit_status") == "Submitted"
+            else "limit"
         )
     except RepairCheckpointCaptured:
         if not stopped_at_capture:

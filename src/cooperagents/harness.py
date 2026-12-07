@@ -155,8 +155,7 @@ def _tree_health(env: Environment) -> bool:
 def _apply_commit(env: Environment, patch: str, msg: str) -> None:
     env.write_file(".cb_d.patch", patch)
     env.execute(
-        "git apply --whitespace=nowarn .cb_d.patch 2>/dev/null "
-        "|| git apply --3way .cb_d.patch 2>/dev/null || true; rm -f .cb_d.patch"
+        "git apply --whitespace=nowarn .cb_d.patch 2>/dev/null || git apply --3way .cb_d.patch 2>/dev/null || true; rm -f .cb_d.patch"
     )
     env.execute(f"git add -A && git {_GIT_ID} commit -q -m '{msg}' || true")
 
@@ -184,6 +183,7 @@ def _threeway_merge(env: Environment, deltas: list[str]) -> tuple[bool, str]:
             env.execute("git merge --abort 2>/dev/null || true")
             return True, ""
     return False, strip_test_sections(env.git_diff())
+
 
 EnvFactory = Callable[[str], Environment]
 LLMFactory = Callable[[str, str], LLMClient]
@@ -260,7 +260,7 @@ _COORDINATION_WORKFLOW = (
     "Do not use send_message for the acknowledgment, claim completion or agreement, or repeat it without "
     "a new notice. Then continue work with normal tools in that same response. Example: assistant text "
     "'I received the coordinator's scope request; I'll inspect the relevant files now,' followed by "
-    "bash {\"command\":\"ls src\"}.\n\n"
+    'bash {"command":"ls src"}.\n\n'
     "COORDINATION — after acknowledging, inspect the relevant code, then send your proposed files, regions and "
     "shared interfaces to your teammates and to the coordinator using send_message. Confirm disputed "
     "shared responsibilities before editing those regions. While waiting, continue read-only exploration, "
@@ -476,7 +476,9 @@ class _Coordinator:
         self._complete = (
             complete
             if complete is not None
-            else None if completion is not None else _default_planner_complete(
+            else None
+            if completion is not None
+            else _default_planner_complete(
                 model,
                 None,
                 None,
@@ -618,8 +620,12 @@ class _Coordinator:
                 self.publish(message.sender, message.addressed_to, message.content, synthetic=True)
             self.update_notebook(plan.content)
             self._emit(
-                "initial_plan_injected", pair=plan.pair, source_base_commit=plan.source_base_commit,
-                bundle_sha256=plan.bundle_sha256, synthetic=True, history_message_ids=list(range(1, len(plan.history) + 1)),
+                "initial_plan_injected",
+                pair=plan.pair,
+                source_base_commit=plan.source_base_commit,
+                bundle_sha256=plan.bundle_sha256,
+                synthetic=True,
+                history_message_ids=list(range(1, len(plan.history) + 1)),
                 feature_sha256=dict(plan.feature_sha256),
             )
             self._set_final_plan_locked("injected")
@@ -805,16 +811,19 @@ class _Coordinator:
         if self._plan_context.get(aid) != marker:
             if self.phase == "planning":
                 text = (
-                    (HUMAN_PLANNING_MODE if self.coordination_variant == "human-prompt" else PLANNING_MODE)
-                    + f"\nCurrent notebook version: {self._version}\n<planning_notebook>\n{self._notebook}\n</planning_notebook>"
-                )
+                    HUMAN_PLANNING_MODE if self.coordination_variant == "human-prompt" else PLANNING_MODE
+                ) + f"\nCurrent notebook version: {self._version}\n<planning_notebook>\n{self._notebook}\n</planning_notebook>"
             else:
                 if self.initial_plan is not None and aid not in self._summary_delivered:
                     summary = dict(self.initial_plan.worker_summaries).get(aid)
                     if summary is not None:
-                        agent.add_messages(agent.model.format_message(
-                            role="assistant", content=summary, extra={"summary": True},
-                        ))
+                        agent.add_messages(
+                            agent.model.format_message(
+                                role="assistant",
+                                content=summary,
+                                extra={"summary": True},
+                            )
+                        )
                         self._summary_delivered.add(aid)
                         self._emit("worker_summary_delivery", target=aid, content=summary, synthetic=True)
                 text = self._implementation_text()
@@ -921,10 +930,7 @@ class _Coordinator:
                 )
             else:
                 code = "SUBMISSION_AWAITS_HANDOFF" if self.phase == "implementation" else "SUBMISSION_NOT_ALLOWED_IN_PLANNING"
-                text = (
-                    f"{code}\nCurrent phase: {self.phase}. "
-                    "This command was not executed and your task was not submitted.\n"
-                )
+                text = f"{code}\nCurrent phase: {self.phase}. This command was not executed and your task was not submitted.\n"
             if self.phase in ("planning", "finalizing") and executed:
                 text += "Do not make further project edits.\n"
             if self.phase == "implementation":
@@ -947,10 +953,13 @@ class _Coordinator:
         if self.planning_only and self._final_plan is not None:
             from cooperagents.vendor.mini_swe.exceptions import PlanningComplete
 
-            raise PlanningComplete({
-                "role": "exit", "content": "Planning complete",
-                "extra": {"exit_status": "PlanningComplete", "submission": ""},
-            })
+            raise PlanningComplete(
+                {
+                    "role": "exit",
+                    "content": "Planning complete",
+                    "extra": {"exit_status": "PlanningComplete", "submission": ""},
+                }
+            )
 
     def planning_metrics(self) -> dict:
         with self._lock:
@@ -998,8 +1007,10 @@ class _Coordinator:
 
     def mark_finished(self, agent_id: str, status: str) -> None:
         with self._lock:
-            if self._planning and self.phase != "complete" and (
-                self.phase != "implementation" or len(self._delivered) != len(self._assignments)
+            if (
+                self._planning
+                and self.phase != "complete"
+                and (self.phase != "implementation" or len(self._delivered) != len(self._assignments))
             ):
                 self._fail_planning_locked(f"worker_exit:{agent_id}:{status}")
             self._finished[agent_id] = status
@@ -1166,7 +1177,8 @@ class _Coordinator:
                 if self.coordination_variant == "human-prompt":
                     instruction = (
                         "Notebook updated! Read /coordination/notebook.md before continuing affected work."
-                        if notebook_updated else "Read /coordination/notebook.md if needed."
+                        if notebook_updated
+                        else "Read /coordination/notebook.md if needed."
                     )
                     text = (
                         f"[COORDINATION NOTEBOOK]\nVersion: {version}\n"
@@ -1232,8 +1244,11 @@ class _Coordinator:
                     command = action.get("command")
                     code = extra.get("returncode")
                     if (
-                        action.get("tool_name") == "bash" and isinstance(command, str) and command.strip()
-                        and isinstance(code, int) and not isinstance(code, bool)
+                        action.get("tool_name") == "bash"
+                        and isinstance(command, str)
+                        and command.strip()
+                        and isinstance(code, int)
+                        and not isinstance(code, bool)
                         and extra.get("exception_info") != "action was not executed"
                         and "[output truncated after " not in raw
                     ):
@@ -1392,9 +1407,7 @@ class _Coordinator:
             observation["git_snapshots"] = git_evidence.metadata()
             if initial and self.planning_only:
                 # Initial source identity is stable; publication wall clocks add no task evidence.
-                observation["git_snapshots"]["workers"] = {
-                    aid: {"sha": snapshot.sha} for aid, snapshot in git_evidence.workers.items()
-                }
+                observation["git_snapshots"]["workers"] = {aid: {"sha": snapshot.sha} for aid, snapshot in git_evidence.workers.items()}
         if self.coordination_mode == "direct":
             observation["replies"] = list(self._pending)
         observation["previous_error"] = self._last_error
@@ -1402,8 +1415,10 @@ class _Coordinator:
         if self.coordination_variant == "human-prompt":
             protocol = (HUMAN_PLANNING_BASE if human_planning else HUMAN_COORDINATOR_BASE) + "\n"
             if initial:
-                initial_protocol = HUMAN_PLANNING_INITIAL if human_planning else (
-                    HUMAN_IMPLEMENTATION_INITIAL if self._planning else HUMAN_COORDINATOR_INITIAL
+                initial_protocol = (
+                    HUMAN_PLANNING_INITIAL
+                    if human_planning
+                    else (HUMAN_IMPLEMENTATION_INITIAL if self._planning else HUMAN_COORDINATOR_INITIAL)
                 )
                 protocol += "\n" + initial_protocol + "\n"
         else:
@@ -1463,7 +1478,9 @@ class _Coordinator:
                 response = self.completion.complete(
                     messages=[*([{"role": "system", "content": system}] if system else []), {"role": "user", "content": prompt}],
                     tools=self._tools,
-                    actor_id="coordinator", call_id=self._coordinator_calls, trace=self.trace,
+                    actor_id="coordinator",
+                    call_id=self._coordinator_calls,
+                    trace=self.trace,
                 )
             elif self._injected:
                 response = self._complete(system + "\n" + prompt if system else prompt)
@@ -1686,7 +1703,8 @@ class _DeterministicCoordinator:
         if result.exit_code or cls._last_message(agent) is not marker:
             return set()
         return {
-            entry[3:] for entry in result.stdout.split("\0")
+            entry[3:]
+            for entry in result.stdout.split("\0")
             if len(entry) > 3 and not entry[3:].startswith(".cb_checks") and entry[3:] != "patch.txt"
         }
 
@@ -1789,7 +1807,7 @@ class _TeammatePoller:
             try:
                 rows = self._board_bus.list_tasks()
                 cur = "; ".join(
-                    f"{t.get('owner') or '?'}:{t.get('status','open')}:{t.get('title','')[:40]}"
+                    f"{t.get('owner') or '?'}:{t.get('status', 'open')}:{t.get('title', '')[:40]}"
                     for t in rows
                     if (t.get("owner") or "") != self._self
                 )
@@ -1824,8 +1842,7 @@ def _gather_merge_evidence(env: Environment) -> str:
     """R2: collect concrete merge-damage evidence for the repair brief."""
     parts: list[str] = []
     rej = env.execute(
-        "for f in $(find . -path ./.git -prune -o -name '*.rej' -print | head -6); do "
-        "echo \"=== $f\"; head -40 $f; done"
+        "for f in $(find . -path ./.git -prune -o -name '*.rej' -print | head -6); do echo \"=== $f\"; head -40 $f; done"
     ).stdout.strip()
     if rej:
         parts.append("REJECTED HUNKS (apply these changes manually where they belong):\n" + rej[:3000])
@@ -1850,9 +1867,9 @@ def _gather_merge_evidence(env: Environment) -> str:
     if bad:
         parts.append("SYNTAX ERRORS:\n" + bad[:800])
     checks = env.execute(
-        "for f in .cb_checks/*.py; do [ -f \"$f\" ] || continue; "
+        'for f in .cb_checks/*.py; do [ -f "$f" ] || continue; '
         "out=$(timeout 60 python3 $f 2>&1); rc=$?; "
-        "if [ $rc -ne 0 ]; then echo \"=== $f FAILED (rc=$rc)\"; echo \"$out\" | tail -8; fi; done"
+        'if [ $rc -ne 0 ]; then echo "=== $f FAILED (rc=$rc)"; echo "$out" | tail -8; fi; done'
     ).stdout.strip()
     if checks:
         parts.append("FAILING ACCEPTANCE CHECKS:\n" + checks[:2000])
@@ -1977,12 +1994,24 @@ def repair_brief(env: Environment, spec: TeamSpec, assignments: list[Assignment]
     return task
 
 
-def run_repair_tail(env: Environment, *, spec: TeamSpec, assignments: list[Assignment], seeds: dict[str, AgentResult],
-                    run_agent: Callable, check_gate: Callable[[], bool], gate_checks: list[dict],
-                    checkpoint_dir: Path | None = None,
-                    trace=None, first_task: str | None = None, checkpoint_bus: TeamBus | None = None,
-                    stop_after_repair_checkpoint: bool = False, training_selection: dict | None = None,
-                    initial_health: bool = False, merged_metadata: dict | None = None) -> list[dict]:
+def run_repair_tail(
+    env: Environment,
+    *,
+    spec: TeamSpec,
+    assignments: list[Assignment],
+    seeds: dict[str, AgentResult],
+    run_agent: Callable,
+    check_gate: Callable[[], bool],
+    gate_checks: list[dict],
+    checkpoint_dir: Path | None = None,
+    trace=None,
+    first_task: str | None = None,
+    checkpoint_bus: TeamBus | None = None,
+    stop_after_repair_checkpoint: bool = False,
+    training_selection: dict | None = None,
+    initial_health: bool = False,
+    merged_metadata: dict | None = None,
+) -> list[dict]:
     """Shared by full-team and checkpoint entrypoints; no initial health check here."""
     if training_selection is not None and not stop_after_repair_checkpoint:
         raise ValueError("Training selection requires stop_after_repair_checkpoint")
@@ -1999,21 +2028,36 @@ def run_repair_tail(env: Environment, *, spec: TeamSpec, assignments: list[Assig
             capture_started = time.monotonic()
             from cooperagents.checkpoint import save_checkpoint, sha256
             from cooperagents.repair import capture_repair_input
+
             repair_input = capture_repair_input(
-                agent, task=task, spec=spec, assignments=assignments, command_timeout=agent.env._timeout,
-                guard_git=agent.env._guard_git, time_limit_s=spec.repair_time_limit,
+                agent,
+                task=task,
+                spec=spec,
+                assignments=assignments,
+                command_timeout=agent.env._timeout,
+                guard_git=agent.env._guard_git,
+                time_limit_s=spec.repair_time_limit,
                 bus=checkpoint_bus,
                 capture_profile="merged_state_v1" if merged_metadata is not None else None,
             )
             if training_selection is not None:
                 repair_input.source_hashes["training_selection.py"] = sha256(Path(__file__).with_name("training_selection.py"))
-            save_checkpoint(env, checkpoint_dir / f"before-{actor}", metadata=dict(
-                boundary="repair_agent_start", task=task, attempt=attempt,
-                healthy=training_selection["initial_healthy"] if training_selection is not None else initial_health,
-                gate_checks=gate_checks, **(merged_metadata or {}),
-                **({"training_selection": training_selection} if training_selection is not None else {}),
-            ), repair_input=repair_input, trace=partial(trace, actor) if trace else None,
-                capture_format="v3" if stop_after_repair_checkpoint and hasattr(env, "capture_repair_checkpoint") else "legacy")
+            save_checkpoint(
+                env,
+                checkpoint_dir / f"before-{actor}",
+                metadata=dict(
+                    boundary="repair_agent_start",
+                    task=task,
+                    attempt=attempt,
+                    healthy=training_selection["initial_healthy"] if training_selection is not None else initial_health,
+                    gate_checks=gate_checks,
+                    **(merged_metadata or {}),
+                    **({"training_selection": training_selection} if training_selection is not None else {}),
+                ),
+                repair_input=repair_input,
+                trace=partial(trace, actor) if trace else None,
+                capture_format="v3" if stop_after_repair_checkpoint and hasattr(env, "capture_repair_checkpoint") else "legacy",
+            )
             capture_seconds += time.monotonic() - capture_started
             capture_complete = True
             if stop_after_repair_checkpoint and attempt == 1:
@@ -2025,8 +2069,14 @@ def run_repair_tail(env: Environment, *, spec: TeamSpec, assignments: list[Assig
         result = run_agent(actor, task, capture if checkpoint_dir is not None else None)
         seeds[actor] = result
         if stop_after_repair_checkpoint or result.status == "checkpointed":
-            if not (stop_after_repair_checkpoint and attempt == 1 and capture_complete
-                    and result.status == "checkpointed" and result.steps == 0 and result.error is None):
+            if not (
+                stop_after_repair_checkpoint
+                and attempt == 1
+                and capture_complete
+                and result.status == "checkpointed"
+                and result.steps == 0
+                and result.error is None
+            ):
                 raise RuntimeError("Repair did not stop at the completed first checkpoint")
             from cooperagents.repair import load_repair_input
 
@@ -2324,6 +2374,15 @@ class UnifiedHarness:
         integrated_patch = ""  # cumulative diff across the team so far (seed mode)
         raw_worker_patches: dict[str, str] = {}
         merged_state = None
+        pair_state = None
+        if spec.presub_merge_policy == "v1":
+            from cooperagents.presub_merge import PairSubmissionState
+
+            pair_state = PairSubmissionState(
+                (a.agent_id for a in assignments),
+                js_build=bool(getattr(spec.completion_gate, "keywords", {}).get("js_build", False)),
+                trace=self.trajectory.emit if self.trajectory else None,
+            )
         member_patches: list[str] = []  # each agent's own diff (no-seed mode)
         team_lead_patch: str | None = None  # team_roles: lead's merged tree is the submission
         prior: list[str] = []
@@ -2389,6 +2448,7 @@ class UnifiedHarness:
             contract = _build_contract(assignments, spec.model) if spec.contract_first else ""
             # Create all environments before starting coordinator observations and Git sync.
             with ExitStack() as cleanup:
+
                 def register_cleanup(callback, *args) -> None:
                     if not self.planning_only:
                         cleanup.callback(callback, *args)
@@ -2440,7 +2500,9 @@ class UnifiedHarness:
                     register_cleanup(coord_env.cleanup)
                 if spec.deterministic_coordinator:
                     deterministic = _DeterministicCoordinator(
-                        coop_envs, interval=self.deterministic_coordinator_interval_s, complete=self.coordinator_complete,
+                        coop_envs,
+                        interval=self.deterministic_coordinator_interval_s,
+                        complete=self.coordinator_complete,
                     )
                     monitor_thread = threading.Thread(target=deterministic.run, daemon=True)
                     monitor_thread.start()
@@ -2510,19 +2572,33 @@ class UnifiedHarness:
                         gate = DecisionGate(gate_config, recorder, budget=budget, instructions=instructions, **criteria)
                     elif gate_config.policy == "random":
                         gate = RandomGate(
-                            gate_config, budget=budget, repo=spec.repo, task_id=spec.task_id,
-                            features=",".join(map(str, sorted(spec.features))), rollout_index=0,
-                            instructions=instructions, **criteria,
+                            gate_config,
+                            budget=budget,
+                            repo=spec.repo,
+                            task_id=spec.task_id,
+                            features=",".join(map(str, sorted(spec.features))),
+                            rollout_index=0,
+                            instructions=instructions,
+                            **criteria,
                         )
                     else:
                         gate = RuleGate(gate_config, budget, instructions=instructions, **criteria)
                     agent_coord = AgentCoordinator(
-                        coord_env, bus, assignments, config=agent_config, gate=gate,
+                        coord_env,
+                        bus,
+                        assignments,
+                        config=agent_config,
+                        gate=gate,
                         trackers={aid: SignalTracker(aid, agent_config.signals) for aid in roster},
                         evidence=gitsync.evidence if gitsync is not None else GitEvidence,
-                        overlap_signals=overlap_signals, decision_recorder=recorder,
-                        complete=self.agent_coordinator_complete, model=spec.model, trajectory=self.trajectory,
-                        presub_merge=spec.select_integration is not None, step_limit=self.step_limit, time_limit_s=spec.agent_time_limit,
+                        overlap_signals=overlap_signals,
+                        decision_recorder=recorder,
+                        complete=self.agent_coordinator_complete,
+                        model=spec.model,
+                        trajectory=self.trajectory,
+                        presub_merge=spec.select_integration is not None or spec.presub_merge_policy == "v1",
+                        step_limit=self.step_limit,
+                        time_limit_s=spec.agent_time_limit,
                         overrides_sha256=self.agent_overrides_sha256,
                     )
                     register_cleanup(agent_coord.finish)
@@ -2533,8 +2609,7 @@ class UnifiedHarness:
                     recover = getattr(env, "recover_shared_diff", None)
                     if recover is not None:
                         return recover(aid), "shared_branch_recovery"
-                    vol = next((v.split(":")[0] for v in getattr(env, "volumes", None) or []
-                                if v.endswith(":/cbshared")), None)
+                    vol = next((v.split(":")[0] for v in getattr(env, "volumes", None) or [] if v.endswith(":/cbshared")), None)
                     if not vol or base == "HEAD":
                         return "", "empty_working_tree"
                     if os.getenv("COOPER_RUNTIME", "docker") == "docker":
@@ -2543,7 +2618,9 @@ class UnifiedHarness:
                         command = ["git", f"--git-dir={Path(vol) / 'repo.git'}"]
                     result = subprocess.run(
                         [*command, "diff", "--binary", "--no-ext-diff", "--no-textconv", base, f"refs/heads/{aid}", "--"],
-                        capture_output=True, text=True, timeout=120,
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
                     )
                     return result.stdout if result.returncode == 0 else "", "shared_volume_recovery"
 
@@ -2585,8 +2662,11 @@ class UnifiedHarness:
 
                         def capture_raw():
                             raw, source = collect_raw_diff(env, aid)
-                            if (self.capture_merged_state or self.persist_worker_patches
-                                    or (coordinator is not None and coordinator._planning)):
+                            if (
+                                self.capture_merged_state
+                                or self.persist_worker_patches
+                                or (coordinator is not None and coordinator._planning)
+                            ):
                                 raw_worker_patches[aid] = raw
                             if coordinator is not None and coordinator._planning:
                                 result.patch = raw
@@ -2600,7 +2680,7 @@ class UnifiedHarness:
                             trace=partial(self.trajectory.emit, aid) if self.trajectory else None,
                         )
 
-                def run_coop(a: Assignment) -> tuple[str, AgentResult, str]:
+                def _run_coop(a: Assignment) -> tuple[str, AgentResult, str]:
                     env = coop_envs[a.agent_id]
                     if spec.team_roles:
                         # Complete-Team cell: role block replaces the generic
@@ -2618,17 +2698,21 @@ class UnifiedHarness:
                         r = run_on_shared(env, a.agent_id, a.role, task, a.feature_id, poller=poller, time_limit_s=spec.agent_time_limit)
                         return a.agent_id, r, collect_diff(env, a.agent_id, r)
                     if True:
-                        mates = ", ".join(
-                            f"{x.agent_id} (feature {x.feature_id})" for x in assignments if x.agent_id != a.agent_id
-                        )
-                        task = a.task + (
-                            f"\n\nTEAMMATES: {mates} are assigned features in parallel repository copies. "
-                            "Follow the host-provided phase. Coordinate proposed edit regions, shared interfaces and dependencies."
-                        ) if self.coordination_variant == "human-prompt" else a.task + (
-                            f"\n\nTEAMMATES: {mates} are implementing their features RIGHT NOW in parallel "
-                            "copies of this repo; your diffs will be merged at the end. Coordinate via the "
-                            "send_message tool (incoming messages appear as [Message from ...]): agree on "
-                            "shared names/signatures early and avoid editing the same regions."
+                        mates = ", ".join(f"{x.agent_id} (feature {x.feature_id})" for x in assignments if x.agent_id != a.agent_id)
+                        task = (
+                            a.task
+                            + (
+                                f"\n\nTEAMMATES: {mates} are assigned features in parallel repository copies. "
+                                "Follow the host-provided phase. Coordinate proposed edit regions, shared interfaces and dependencies."
+                            )
+                            if self.coordination_variant == "human-prompt"
+                            else a.task
+                            + (
+                                f"\n\nTEAMMATES: {mates} are implementing their features RIGHT NOW in parallel "
+                                "copies of this repo; your diffs will be merged at the end. Coordinate via the "
+                                "send_message tool (incoming messages appear as [Message from ...]): agree on "
+                                "shared names/signatures early and avoid editing the same regions."
+                            )
                         )
                         if spec.preserve_invariants and a.feature_id is not None:
                             # Q8: the published check is used ONLY for best-of-N candidate
@@ -2692,27 +2776,65 @@ class UnifiedHarness:
                         if agent_coord is not None:
                             assert poller is not None  # Agent mode requires Git sharing.
                             agent_poller = AgentCoordinatorPoller(
-                                agent_coord, a.agent_id, env, poller, parse_steps=parse_steps, probe=DiffProbe.run,
+                                agent_coord,
+                                a.agent_id,
+                                env,
+                                poller,
+                                parse_steps=parse_steps,
+                                probe=DiffProbe.run,
                             )
                             r = run_on_shared(
-                                env, a.agent_id, a.role, task, a.feature_id, poller=agent_poller,
-                                time_limit_s=spec.agent_time_limit, on_start=agent_poller.attach,
-                                completion_gate=composed_completion_gate(agent_coord, a.agent_id, spec.completion_gate),
+                                env,
+                                a.agent_id,
+                                a.role,
+                                task,
+                                a.feature_id,
+                                poller=agent_poller,
+                                time_limit_s=spec.agent_time_limit,
+                                on_start=agent_poller.attach,
+                                completion_gate=composed_completion_gate(
+                                    agent_coord, a.agent_id, pair_state.gate(a.agent_id) if pair_state else spec.completion_gate
+                                ),
                             )
                             agent_coord.worker_finished(a.agent_id, r.status)
                             return a.agent_id, r, collect_diff(env, a.agent_id, r)
                         r = run_on_shared(
-                            env, a.agent_id, a.role, task, a.feature_id, poller=poller, monitor=coordinator,
-                            time_limit_s=spec.agent_time_limit, deterministic_monitor=deterministic,
+                            env,
+                            a.agent_id,
+                            a.role,
+                            task,
+                            a.feature_id,
+                            poller=poller,
+                            monitor=coordinator,
+                            time_limit_s=spec.agent_time_limit,
+                            deterministic_monitor=deterministic,
+                            completion_gate=pair_state.gate(a.agent_id) if pair_state else None,
                         )
 
                         return a.agent_id, r, "" if self.planning_only else collect_diff(env, a.agent_id, r)
                     return None  # unreachable
 
+                def run_coop(a: Assignment) -> tuple[str, AgentResult, str]:
+                    if pair_state is None:
+                        return _run_coop(a)
+                    try:
+                        try:
+                            return _run_coop(a)
+                        except Exception as exc:
+                            result = AgentResult(a.agent_id, a.role, "error", feature_id=a.feature_id, error=str(exc))
+                            return a.agent_id, result, collect_diff(coop_envs[a.agent_id], a.agent_id, result)
+                    finally:
+                        assert gitsync is not None
+                        sha = gitsync.publish_now(a.agent_id)
+                        pair_state.published(a.agent_id, sha)
+
                 with ThreadPoolExecutor(max_workers=len(roster)) as ex:
                     for aid, r, diff in ex.map(run_coop, assignments):
                         seeds[aid] = r
                         member_patches.append(diff)
+                        if pair_state is not None:
+                            raw_worker_patches[aid] = pair_state.pre_merge.get(aid, diff)
+                            r.patch = strip_test_sections(raw_worker_patches[aid])
                         if spec.team_roles and aid == assignments[0].agent_id:
                             team_lead_patch = diff
                         prior.append(f"feature {roster[aid].feature_id}" if roster[aid].feature_id is not None else roster[aid].role)
@@ -2720,8 +2842,11 @@ class UnifiedHarness:
                 if coordinator.error is not None:
                     raise coordinator.error
                 return RunResult(
-                    run_id=spec.run_id, repo=spec.repo, task_id=spec.task_id,
-                    features=sorted(spec.features), seeds=seeds,
+                    run_id=spec.run_id,
+                    repo=spec.repo,
+                    task_id=spec.task_id,
+                    features=sorted(spec.features),
+                    seeds=seeds,
                     duration_seconds=time.time() - start,
                     integrated=AgentResult(
                         agent_id="team", role="team", status="planned" if coordinator._final_plan is not None else "planning_failed"
@@ -2774,8 +2899,7 @@ class UnifiedHarness:
                             "your contract to teammates who build on your work; keep it small and fast."
                         )
                 pre_healthy = _tree_health(env) if spec.do_no_harm else True
-                seeds[a.agent_id] = run_on_shared(env, a.agent_id, a.role, task, a.feature_id,
-                                                  time_limit_s=spec.agent_time_limit)
+                seeds[a.agent_id] = run_on_shared(env, a.agent_id, a.role, task, a.feature_id, time_limit_s=spec.agent_time_limit)
                 raw = env.git_diff()
                 if not spec.seed_prior and (self.capture_merged_state or self.persist_worker_patches):
                     raw_worker_patches[a.agent_id] = raw
@@ -2816,7 +2940,25 @@ class UnifiedHarness:
         # the independent member patches in a fresh integrator container.
         if not spec.seed_prior:
             integrated_patch = ""  # rebuild from member patches below
-        if spec.team_roles and team_lead_patch is not None:
+        v1_mode = None
+        if pair_state is not None:
+            owner = pair_state.owner
+            if pair_state.terminal_conflict:
+                v1_mode = "terminal_conflict"
+            elif owner is not None and pair_state.merge_ok and seeds[owner].status.lower() == "submitted":
+                v1_mode = "last_merged"
+            else:
+                v1_mode = "fallback_threeway"
+                member_patches = [strip_test_sections(raw_worker_patches[a.agent_id]) for a in assignments_all]
+            merged_state = {"presub_merge_policy": "v1", "integration_mode": v1_mode, "owner": owner, "reason": v1_mode}
+            if self.trajectory:
+                self.trajectory.emit("harness", "integration", mode=v1_mode, owner=owner, reason=v1_mode)
+        if v1_mode == "terminal_conflict":
+            integrated_patch = ""
+        elif v1_mode == "last_merged":
+            assert pair_state is not None
+            integrated_patch = member_patches[[a.agent_id for a in assignments_all].index(pair_state.owner)]
+        elif spec.team_roles and team_lead_patch is not None:
             # Complete-Team cell: the lead already integrated the member's
             # scratchpad patch in its own container; the lead's tree is the
             # team submission (matches CooperBench team-mode scoring).
@@ -2833,7 +2975,7 @@ class UnifiedHarness:
                 integrated_patch = strip_test_sections(env.git_diff())
             finally:
                 env.cleanup()
-        elif not spec.seed_prior and len(member_patches) > 1 and spec.select_integration is not None:
+        elif pair_state is None and not spec.seed_prior and len(member_patches) > 1 and spec.select_integration is not None:
             # Iteration 7 completion (pre-submission merge arms): each agent's
             # final tree ALREADY contains the merged team work and passed the
             # completion gate; 3-way merging two both-merged trees re-creates
@@ -2842,8 +2984,7 @@ class UnifiedHarness:
             # tree mechanically instead of re-merging.
             idx = spec.select_integration(member_patches)
             integrated_patch = member_patches[idx]
-            print(f"[harness] integration=selected chosen={idx} "
-                  f"sizes={[len(p) for p in member_patches]}")
+            print(f"[harness] integration=selected chosen={idx} sizes={[len(p) for p in member_patches]}")
         elif not spec.seed_prior and len(member_patches) > 1:
             # No-seed without an LLM integrator: mechanically merge the independent
             # member patches in a fresh container. A real 3-way merge goes first —
@@ -2854,7 +2995,7 @@ class UnifiedHarness:
             env = env_factory("merge")
             try:
                 merge_base = (env.execute("git rev-parse HEAD").stdout or "").strip()
-                if spec.apply_chain_merge:
+                if spec.apply_chain_merge and pair_state is None:
                     conflict = True  # TK8: force the apply-chain path (repairable damage)
                 else:
                     conflict, _merged = _threeway_merge(env, member_patches)
@@ -2862,7 +3003,7 @@ class UnifiedHarness:
                     env.execute(f"git checkout -q -B _fb {merge_base}" if merge_base else "true")
                     for p in member_patches:
                         seed_prior(env, p)
-                merged_state = {"conflict": conflict, "merge_mode": "apply_chain" if conflict else "3way_clean"}
+                merged_state = {**(merged_state or {}), "conflict": conflict, "merge_mode": "apply_chain" if conflict else "3way_clean"}
                 # Merge hygiene: apply-fallback artifacts (.rej/.orig) are not part
                 # of any feature — without this they ship inside the integrated
                 # diff (observed on qwen14-q4: 7/14 pairs polluted).
@@ -2876,11 +3017,13 @@ class UnifiedHarness:
                     if self.checkpoint_dir is None and self.trajectory is None:
                         return _gate(env)
                     trace = partial(self.trajectory.emit, "merge_gate") if self.trajectory else None
+
                     class GateEnv:
                         def execute(_self, command, *, timeout=60):
                             result = record_call(trace, env.execute, command=command, timeout=timeout)
                             gate_checks.append(dict(command=command, timeout=timeout, **asdict(result)))
                             return result
+
                     return _gate(GateEnv())
 
                 initial_healthy = healthy = check_gate() if spec.repair_integrator or self.capture_merged_state else None
@@ -2890,39 +3033,64 @@ class UnifiedHarness:
                     from cooperagents.training_selection import SOURCE_CONFLICT_COMMAND, select_training_checkpoint
                     from cooperagents.trajectory import record_call
 
-                    scan = record_call(partial(self.trajectory.emit, "training_selection"), env.execute,
-                                       command=SOURCE_CONFLICT_COMMAND, timeout=60)
+                    scan = record_call(
+                        partial(self.trajectory.emit, "training_selection"), env.execute, command=SOURCE_CONFLICT_COMMAND, timeout=60
+                    )
                     training_selection = select_training_checkpoint(initial_healthy, scan)
                     self.trajectory.emit("training_selection", "checkpoint_selection", **training_selection)
                 if self.checkpoint_dir is not None and not self.only_first_repair_checkpoint and not self.capture_merged_state:
                     from cooperagents.checkpoint import save_checkpoint
 
-                    save_checkpoint(env, self.checkpoint_dir / "pre-repair", metadata=dict(
-                        boundary="merged_before_repair", conflict=conflict, apply_chain=spec.apply_chain_merge,
-                        repair_enabled=spec.repair_integrator, healthy=healthy, gate_checks=gate_checks,
-                        gate="behavioral" if spec.behavioral_gate else "syntax_build",
-                        task=_merge_repair_task(assignments_all),
-                    ), trace=partial(self.trajectory.emit, "merge") if self.trajectory else None)
+                    save_checkpoint(
+                        env,
+                        self.checkpoint_dir / "pre-repair",
+                        metadata=dict(
+                            boundary="merged_before_repair",
+                            conflict=conflict,
+                            apply_chain=spec.apply_chain_merge,
+                            repair_enabled=spec.repair_integrator,
+                            healthy=healthy,
+                            gate_checks=gate_checks,
+                            gate="behavioral" if spec.behavioral_gate else "syntax_build",
+                            task=_merge_repair_task(assignments_all),
+                        ),
+                        trace=partial(self.trajectory.emit, "merge") if self.trajectory else None,
+                    )
                 repair_started = time.monotonic()
                 attempts = []
-                if self.capture_merged_state or (spec.repair_integrator and (not healthy or (training_selection is not None
-                                                              and training_selection["reason"] == "source_conflict"))):
+                if self.capture_merged_state or (
+                    spec.repair_integrator
+                    and (not healthy or (training_selection is not None and training_selection["reason"] == "source_conflict"))
+                ):
+
                     def run_repair_agent(actor, task, on_start):
                         return run_on_shared(
-                            env, actor, "integrator", task, None,
-                            step_limit=spec.repair_step_limit, time_limit_s=spec.repair_time_limit,
+                            env,
+                            actor,
+                            "integrator",
+                            task,
+                            None,
+                            step_limit=spec.repair_step_limit,
+                            time_limit_s=spec.repair_time_limit,
                             on_start=on_start,
                         )
 
                     attempts = run_repair_tail(
-                        env, spec=spec, assignments=assignments_all, seeds=seeds,
-                        run_agent=run_repair_agent, check_gate=check_gate, gate_checks=gate_checks,
+                        env,
+                        spec=spec,
+                        assignments=assignments_all,
+                        seeds=seeds,
+                        run_agent=run_repair_agent,
+                        check_gate=check_gate,
+                        gate_checks=gate_checks,
                         checkpoint_dir=self.checkpoint_dir,
                         checkpoint_bus=bus,
                         stop_after_repair_checkpoint=self.stop_after_repair_checkpoint or self.capture_merged_state,
-                        training_selection=training_selection, initial_health=bool(initial_healthy),
+                        training_selection=training_selection,
+                        initial_health=bool(initial_healthy),
                         merged_metadata={"conflict": conflict, "merge_mode": "apply_chain" if conflict else "3way_clean"}
-                        if self.capture_merged_state else None,
+                        if self.capture_merged_state
+                        else None,
                         trace=self.trajectory.emit if self.trajectory else None,
                     )
                     checkpoint_captured = (self.stop_after_repair_checkpoint or self.capture_merged_state) and not attempts
@@ -2938,13 +3106,21 @@ class UnifiedHarness:
                     integrated_patch = strip_test_sections(raw_integrated_patch)
                     if self.checkpoint_dir is not None and not self.only_first_repair_checkpoint:
                         # Capture after final collect_diff so the saved patch is the actual submission.
-                        save_checkpoint(env, self.checkpoint_dir / "post-repair", metadata=dict(
-                            boundary="integrated_submission", healthy=healthy, gate_checks=gate_checks, attempts=attempts,
-                            repair_duration_seconds=sum(a["duration_seconds"] for a in attempts),
-                            repair_wall_seconds_including_checkpoints=time.monotonic() - repair_started if attempts else 0,
-                            results={aid: asdict(r) for aid, r in seeds.items() if aid.startswith("integrator")},
-                        ), collect_patch=lambda: (raw_integrated_patch, "integrated_submission"),
-                            trace=partial(self.trajectory.emit, "merge") if self.trajectory else None)
+                        save_checkpoint(
+                            env,
+                            self.checkpoint_dir / "post-repair",
+                            metadata=dict(
+                                boundary="integrated_submission",
+                                healthy=healthy,
+                                gate_checks=gate_checks,
+                                attempts=attempts,
+                                repair_duration_seconds=sum(a["duration_seconds"] for a in attempts),
+                                repair_wall_seconds_including_checkpoints=time.monotonic() - repair_started if attempts else 0,
+                                results={aid: asdict(r) for aid, r in seeds.items() if aid.startswith("integrator")},
+                            ),
+                            collect_patch=lambda: (raw_integrated_patch, "integrated_submission"),
+                            trace=partial(self.trajectory.emit, "merge") if self.trajectory else None,
+                        )
             finally:
                 env.cleanup()
         elif not spec.seed_prior:
@@ -2964,7 +3140,13 @@ class UnifiedHarness:
         integrated = AgentResult(
             agent_id="team",
             role="integrated",
-            status="checkpointed" if checkpoint_captured else "submitted" if integrated_patch.strip() else "error",
+            status="merge_unresolved"
+            if v1_mode == "terminal_conflict"
+            else "checkpointed"
+            if checkpoint_captured
+            else "submitted"
+            if integrated_patch.strip()
+            else "error",
             patch=integrated_patch,
             cost=sum(r.cost for r in seeds.values()),
             steps=sum(r.steps for r in seeds.values()),
@@ -2979,17 +3161,37 @@ class UnifiedHarness:
             integrated=integrated,
             duration_seconds=time.time() - start,
             metrics={
-                **({"repair_checkpoint": {"outcome": "captured" if checkpoint_captured else "skipped_healthy",
-                                          **({"selection": training_selection} if training_selection is not None else {})}}
-                   if self.stop_after_repair_checkpoint else {}),
-                **({"raw_worker_patches": raw_worker_patches}
-                   if self.capture_merged_state or self.persist_worker_patches else {}),
-                **({"merged_state": merged_state}
-                   if (self.capture_merged_state or self.persist_worker_patches) and merged_state is not None else {}),
-                **({"merged_state_capture": {
-                    "outcome": "captured", "healthy": initial_healthy,
-                    "merge_mode": "apply_chain" if conflict else "3way_clean",
-                }} if self.capture_merged_state else {}),
+                **(
+                    {
+                        "repair_checkpoint": {
+                            "outcome": "captured" if checkpoint_captured else "skipped_healthy",
+                            **({"selection": training_selection} if training_selection is not None else {}),
+                        }
+                    }
+                    if self.stop_after_repair_checkpoint
+                    else {}
+                ),
+                **(
+                    {"raw_worker_patches": raw_worker_patches}
+                    if self.capture_merged_state or self.persist_worker_patches or pair_state is not None
+                    else {}
+                ),
+                **(
+                    {"merged_state": merged_state}
+                    if (self.capture_merged_state or self.persist_worker_patches or pair_state is not None) and merged_state is not None
+                    else {}
+                ),
+                **(
+                    {
+                        "merged_state_capture": {
+                            "outcome": "captured",
+                            "healthy": initial_healthy,
+                            "merge_mode": "apply_chain" if conflict else "3way_clean",
+                        }
+                    }
+                    if self.capture_merged_state
+                    else {}
+                ),
                 **coordination_metrics(bus.task_events(), final_tasks=bus.list_tasks()),
                 **({"do_no_harm_discards": gate_discards} if spec.do_no_harm else {}),
                 **(
@@ -3080,9 +3282,7 @@ class UnifiedHarness:
         of decomposition quality.
         """
         start = time.time()
-        specs: list[tuple[int, str]] = [
-            (a.feature_id if a.feature_id is not None else i + 1, a.task) for i, a in enumerate(assignments)
-        ]
+        specs: list[tuple[int, str]] = [(a.feature_id if a.feature_id is not None else i + 1, a.task) for i, a in enumerate(assignments)]
         cap = spec.max_agents if spec.max_agents is not None else len(assignments)
         max_sub = max(1, min(cap, len(assignments) + 1))
         if planner is not None:
@@ -3271,8 +3471,14 @@ class UnifiedHarness:
             env = env_factory(a.agent_id)
             try:
                 res = self._run_worker(
-                    spec, env, agent_id=a.agent_id, role=a.role, task=publish_pre(a) + a.task,
-                    feature_id=a.feature_id, bus=bus, llm=pick_llm(a.agent_id, a.role),
+                    spec,
+                    env,
+                    agent_id=a.agent_id,
+                    role=a.role,
+                    task=publish_pre(a) + a.task,
+                    feature_id=a.feature_id,
+                    bus=bus,
+                    llm=pick_llm(a.agent_id, a.role),
                 )
                 delta = strip_test_sections(env.git_diff())
             except Exception as e:  # noqa: BLE001 - one branch must not kill the run
@@ -3310,13 +3516,22 @@ class UnifiedHarness:
 
         if not conflict and integrated_patch.strip():
             integrated = AgentResult(
-                agent_id="team", role="integrated", status="submitted", patch=integrated_patch,
-                cost=sum(r.cost for r in par_results.values()), steps=sum(r.steps for r in par_results.values()),
+                agent_id="team",
+                role="integrated",
+                status="submitted",
+                patch=integrated_patch,
+                cost=sum(r.cost for r in par_results.values()),
+                steps=sum(r.steps for r in par_results.values()),
                 feature_id=sorted(spec.features)[0] if spec.features else None,
             )
             return RunResult(
-                run_id=spec.run_id, repo=spec.repo, task_id=spec.task_id, features=sorted(spec.features),
-                seeds=par_results, integrated=integrated, duration_seconds=time.time() - start,
+                run_id=spec.run_id,
+                repo=spec.repo,
+                task_id=spec.task_id,
+                features=sorted(spec.features),
+                seeds=par_results,
+                integrated=integrated,
+                duration_seconds=time.time() - start,
                 metrics={"adaptive": True, "topology": "parallel", "conflict": False},
             )
 
@@ -3329,13 +3544,18 @@ class UnifiedHarness:
                 _seed_patch(env, cumulative)
                 prior = [f"feature {p.feature_id}" for p in assignments[: assignments.index(a)] if p.feature_id is not None]
                 task = (
-                    publish_pre(a) + a.task
-                    + f"\n\nTeammates already implemented {', '.join(prior)} — their working code is ALREADY in "
+                    publish_pre(a) + a.task + f"\n\nTeammates already implemented {', '.join(prior)} — their working code is ALREADY in "
                     "this repo (run `git diff`). Build on it and do NOT break it."
                 )
                 res = self._run_worker(
-                    spec, env, agent_id=a.agent_id, role=a.role, task=task,
-                    feature_id=a.feature_id, bus=bus, llm=pick_llm(a.agent_id, a.role),
+                    spec,
+                    env,
+                    agent_id=a.agent_id,
+                    role=a.role,
+                    task=task,
+                    feature_id=a.feature_id,
+                    bus=bus,
+                    llm=pick_llm(a.agent_id, a.role),
                 )
                 cumulative = strip_test_sections(env.git_diff())
             finally:
@@ -3343,13 +3563,22 @@ class UnifiedHarness:
             seq_results[a.agent_id] = res
 
         integrated = AgentResult(
-            agent_id="team", role="integrated", status="submitted" if cumulative.strip() else "error", patch=cumulative,
-            cost=sum(r.cost for r in seq_results.values()), steps=sum(r.steps for r in seq_results.values()),
+            agent_id="team",
+            role="integrated",
+            status="submitted" if cumulative.strip() else "error",
+            patch=cumulative,
+            cost=sum(r.cost for r in seq_results.values()),
+            steps=sum(r.steps for r in seq_results.values()),
             feature_id=sorted(spec.features)[0] if spec.features else None,
         )
         return RunResult(
-            run_id=spec.run_id, repo=spec.repo, task_id=spec.task_id, features=sorted(spec.features),
-            seeds=seq_results, integrated=integrated, duration_seconds=time.time() - start,
+            run_id=spec.run_id,
+            repo=spec.repo,
+            task_id=spec.task_id,
+            features=sorted(spec.features),
+            seeds=seq_results,
+            integrated=integrated,
+            duration_seconds=time.time() - start,
             metrics={"adaptive": True, "topology": "sequential-fallback", "conflict": True},
         )
 
@@ -3370,6 +3599,7 @@ class UnifiedHarness:
         If no selector is given, fall back to the candidate whose integrated diff
         touches the most files (a weak coverage heuristic, offline-safe).
         """
+
         def run_attempt(i: int) -> RunResult:
             cand_bus = InMemoryBus(f"{spec.run_id}-c{i}")
             self._emit(f"best-of-{spec.best_of_n}: attempt {i + 1}")
@@ -3429,6 +3659,27 @@ class UnifiedHarness:
         selector: Callable[[list[RunResult]], int] | None = None,
         planner: Planner | None = None,
     ) -> RunResult:
+        if spec.presub_merge_policy == "v1":
+            if not (getattr(spec.completion_gate, "keywords", {}) or {}).get("merged", False):
+                raise ValueError("v1 requires the presub-merge gate")
+            if (
+                not spec.shared_workspace
+                or not spec.coop_tools
+                or not spec.git_share
+                or spec.seed_prior
+                or spec.worker != "mini_swe"
+                or spec.team_roles
+                or spec.adaptive
+                or spec.decompose
+                or spec.best_of_n != 1
+                or spec.repair_integrator
+                or spec.allow_spawn_tool
+                or spec.verify_fix
+                or spec.completeness_review
+                or self.checkpoint_dir is not None
+                or self.capture_merged_state
+            ):
+                raise ValueError("v1 requires a no-seed mini_swe coop team with Git sharing and no capture or integration tails")
         if spec.agent_coordinator:
             if not spec.shared_workspace or not spec.coop_tools or spec.worker != "mini_swe" or spec.seed_prior or not spec.git_share:
                 raise ValueError("Agent coordinator requires a no-seed mini_swe coop-tools team with Git sharing")
@@ -3436,16 +3687,25 @@ class UnifiedHarness:
             if len(ids) < 2 or len(set(ids)) != len(ids) or "" in ids or "coordinator" in ids:
                 raise ValueError("Agent coordinator requires at least two workers with unique nonempty IDs excluding 'coordinator'")
             if (
-                spec.team_roles or spec.adaptive or spec.decompose or spec.best_of_n != 1 or spec.contract_first
-                or spec.allow_spawn_tool or spec.task_board or spec.claim_mode or spec.wait_protocol
+                spec.team_roles
+                or spec.adaptive
+                or spec.decompose
+                or spec.best_of_n != 1
+                or spec.contract_first
+                or spec.allow_spawn_tool
+                or spec.task_board
+                or spec.claim_mode
+                or spec.wait_protocol
             ):
                 raise ValueError(
                     "Agent coordinator is incompatible with team_roles, adaptive, decompose, best-of-N, contract_first, "
                     "helpers, task_board, claim_mode, or wait_protocol"
                 )
             if (
-                self.coordinator_complete is not None or self.coordinator_completion is not None
-                or self.worker_completion is not None or self.planning_only
+                self.coordinator_complete is not None
+                or self.coordinator_completion is not None
+                or self.worker_completion is not None
+                or self.planning_only
             ):
                 raise ValueError("Agent coordinator requires its own completion callbacks and does not support planning_only")
             agent_config = self.agent_coordinator_config or AgentCoordinatorConfig()
@@ -3459,15 +3719,26 @@ class UnifiedHarness:
                     raise ValueError("random gate requires a matched agent_main result")
                 if type(wakes) is not int or type(horizon) is not int or not 0 <= wakes <= horizon:
                     raise ValueError("random wakes must be between zero and the matched step horizon")
-        elif any(value is not None for value in (
-            self.agent_coordinator_config, self.agent_coordinator_complete, self.agent_gate_complete, self.agent_overrides_sha256,
-        )):
+        elif any(
+            value is not None
+            for value in (
+                self.agent_coordinator_config,
+                self.agent_coordinator_complete,
+                self.agent_gate_complete,
+                self.agent_overrides_sha256,
+            )
+        ):
             raise ValueError("Agent coordinator settings require agent_coordinator")
         if spec.deterministic_coordinator and spec.coordinator:
             raise ValueError("Coordinator families are mutually exclusive")
         if spec.deterministic_coordinator and (
-            not spec.shared_workspace or not spec.coop_tools or spec.worker != "mini_swe"
-            or spec.seed_prior or spec.team_roles or spec.decompose or spec.adaptive
+            not spec.shared_workspace
+            or not spec.coop_tools
+            or spec.worker != "mini_swe"
+            or spec.seed_prior
+            or spec.team_roles
+            or spec.decompose
+            or spec.adaptive
         ):
             raise ValueError("Deterministic coordinator requires a no-seed mini_swe coop-tools team")
         if self.stop_after_repair_checkpoint and not spec.repair_integrator:
@@ -3479,10 +3750,19 @@ class UnifiedHarness:
         ):
             raise ValueError("persist_worker_patches requires a single no-seed team")
         if self.capture_merged_state and (
-            spec.repair_integrator or spec.focused_repair or spec.verify_fix or spec.completeness_review
-            or not spec.shared_workspace or spec.seed_prior or spec.worker != "mini_swe"
-            or spec.best_of_n != 1 or spec.decompose or spec.adaptive or spec.team_roles
-            or spec.select_integration is not None or spec.allow_spawn_tool
+            spec.repair_integrator
+            or spec.focused_repair
+            or spec.verify_fix
+            or spec.completeness_review
+            or not spec.shared_workspace
+            or spec.seed_prior
+            or spec.worker != "mini_swe"
+            or spec.best_of_n != 1
+            or spec.decompose
+            or spec.adaptive
+            or spec.team_roles
+            or spec.select_integration is not None
+            or spec.allow_spawn_tool
         ):
             raise ValueError("Merged-state capture requires a no-seed mechanical merge without repair")
         if self.capture_merged_state:
@@ -3498,14 +3778,20 @@ class UnifiedHarness:
             if not self.capture_merged_state:
                 validate_capture_spec(spec, self.bus)
             ids = [a.agent_id for a in self._build_assignments(spec)]
-            if (len(ids) != 2 if self.capture_merged_state else len(ids) < 2) or len(set(ids)) != len(ids) or any(
-                Path(aid).name != aid or aid in {".", "..", ""} for aid in ids
+            if (
+                (len(ids) != 2 if self.capture_merged_state else len(ids) < 2)
+                or len(set(ids)) != len(ids)
+                or any(Path(aid).name != aid or aid in {".", "..", ""} for aid in ids)
             ):
                 raise ValueError("Repair checkpoints require two workers with unique safe IDs")
         if self.langfuse:
             if (
-                spec.worker != "mini_swe" or not spec.shared_workspace or not spec.coop_tools
-                or spec.best_of_n != 1 or spec.decompose or spec.adaptive
+                spec.worker != "mini_swe"
+                or not spec.shared_workspace
+                or not spec.coop_tools
+                or spec.best_of_n != 1
+                or spec.decompose
+                or spec.adaptive
             ):
                 raise ValueError("Langfuse tracing requires a single mini_swe coop-tools team")
             try:
@@ -3527,16 +3813,23 @@ class UnifiedHarness:
         if self.coordination_variant == "human-prompt" and not (spec.coordinator and spec.coordinator_notebook):
             raise ValueError("Human-prompt coordination requires coordinator and notebook")
         if (
-            spec.coordinator or (
-                self.coordinator_complete is not None and not spec.deterministic_coordinator and not spec.agent_coordinator
-            )
+            spec.coordinator
+            or (self.coordinator_complete is not None and not spec.deterministic_coordinator and not spec.agent_coordinator)
             or self.coordinator_completion is not None
-            or self.worker_completion is not None or self.planning_only
+            or self.worker_completion is not None
+            or self.planning_only
         ) and (
-            not spec.coordinator or not spec.shared_workspace or not spec.coop_tools
-            or spec.worker != "mini_swe" or spec.team_roles
-            or spec.adaptive or spec.decompose or spec.best_of_n != 1
-            or spec.seed_prior or spec.contract_first or spec.allow_spawn_tool
+            not spec.coordinator
+            or not spec.shared_workspace
+            or not spec.coop_tools
+            or spec.worker != "mini_swe"
+            or spec.team_roles
+            or spec.adaptive
+            or spec.decompose
+            or spec.best_of_n != 1
+            or spec.seed_prior
+            or spec.contract_first
+            or spec.allow_spawn_tool
         ):
             raise ValueError(
                 "coordinator requires a single shared-workspace mini_swe coop-tools no-seed team "
@@ -3551,16 +3844,26 @@ class UnifiedHarness:
 
             self.checkpoint_dir.mkdir(parents=True, mode=0o700, exist_ok=False)
             config = asdict(spec)
+            if spec.presub_merge_policy == "v0":
+                config.pop("presub_merge_policy", None)
             config["completion_gate"] = describe_gate(spec.completion_gate)
-            (self.checkpoint_dir / "run.json").write_text(json.dumps(dict(
-                spec=config, assignments=[asdict(a) for a in assignments], step_limit=self.step_limit,
-                stop_after_repair_checkpoint=self.stop_after_repair_checkpoint,
-                only_first_repair_checkpoint=self.only_first_repair_checkpoint,
-                collect_source_conflicts=self.collect_source_conflicts,
-                cost_limit=self.cost_limit, command_timeout=self.command_timeout,
-                coordination_variant=self.coordination_variant,
-                coordinator_implementation_enabled=self.coordinator_implementation_enabled,
-            ), indent=2))
+            (self.checkpoint_dir / "run.json").write_text(
+                json.dumps(
+                    dict(
+                        spec=config,
+                        assignments=[asdict(a) for a in assignments],
+                        step_limit=self.step_limit,
+                        stop_after_repair_checkpoint=self.stop_after_repair_checkpoint,
+                        only_first_repair_checkpoint=self.only_first_repair_checkpoint,
+                        collect_source_conflicts=self.collect_source_conflicts,
+                        cost_limit=self.cost_limit,
+                        command_timeout=self.command_timeout,
+                        coordination_variant=self.coordination_variant,
+                        coordinator_implementation_enabled=self.coordinator_implementation_enabled,
+                    ),
+                    indent=2,
+                )
+            )
         if spec.coordinator:
             ids = [a.agent_id for a in assignments]
             if not ids or len(set(ids)) != len(ids) or "coordinator" in ids:
@@ -3576,9 +3879,19 @@ class UnifiedHarness:
         if self.coordination_mode == "group-chat-planning" and (spec.task_board or spec.claim_mode or spec.allow_spawn_tool):
             raise ValueError("Opening planning does not support task-board, claim-mode, or helpers")
         if self.initial_plan is not None:
-            if (not spec.shared_workspace or spec.worker != "mini_swe" or not spec.coop_tools or spec.seed_prior
-                    or spec.best_of_n != 1 or spec.adaptive or spec.decompose or spec.contract_first
-                    or spec.task_board or spec.claim_mode or spec.allow_spawn_tool):
+            if (
+                not spec.shared_workspace
+                or spec.worker != "mini_swe"
+                or not spec.coop_tools
+                or spec.seed_prior
+                or spec.best_of_n != 1
+                or spec.adaptive
+                or spec.decompose
+                or spec.contract_first
+                or spec.task_board
+                or spec.claim_mode
+                or spec.allow_spawn_tool
+            ):
                 raise ValueError("Initial plan requires the standard two-worker no-seed coop-tools implementation path")
             self.initial_plan.validate_assignments(spec.repo, spec.task_id, assignments)
         if spec.adaptive:

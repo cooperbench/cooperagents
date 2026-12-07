@@ -103,13 +103,26 @@ class Tracker(Protocol):
 
 class GatePolicy(Protocol):
     def decide(
-        self, state: GateState, now: float, *, candidate_id: str, target_step: int, target_status: str,
+        self,
+        state: GateState,
+        now: float,
+        *,
+        candidate_id: str,
+        target_step: int,
+        target_status: str,
     ) -> GateDecision: ...
 
 
 class ScheduledGatePolicy(Protocol):
     def decide(
-        self, state: GateState, now: float, *, candidate_id: str, target_step: int, target_status: str, team_step: int,
+        self,
+        state: GateState,
+        now: float,
+        *,
+        candidate_id: str,
+        target_step: int,
+        target_status: str,
+        team_step: int,
     ) -> GateDecision: ...
 
 
@@ -222,7 +235,7 @@ def _clip(text: str, size: int) -> str:
     if len(text) <= size:
         return text
     half = (size - len(_CLIP)) // 2
-    return text[:half] + _CLIP + text[-(size - len(_CLIP) - half):]
+    return text[:half] + _CLIP + text[-(size - len(_CLIP) - half) :]
 
 
 def _safe_base_url(base_url: str | None) -> str | None:
@@ -243,12 +256,20 @@ class ReadOnlyGit:
         self.snapshot_repo = snapshot_repo
 
     def read(
-        self, name: str, args: dict, *, evidence: GitEvidence, worker: str | None = None, timeout: int = 60,
+        self,
+        name: str,
+        args: dict,
+        *,
+        evidence: GitEvidence,
+        worker: str | None = None,
+        timeout: int = 60,
     ) -> str:
         snapshot = evidence.workers.get(worker) if worker is not None else None
         rev = args.get("rev") if name == "git_show" else args.get("rev", snapshot.sha if snapshot else self.base_sha)
-        if not isinstance(rev, str) or not _SHA.fullmatch(rev) or (
-            rev != self.base_sha and rev not in {item.sha for item in evidence.workers.values()}
+        if (
+            not isinstance(rev, str)
+            or not _SHA.fullmatch(rev)
+            or (rev != self.base_sha and rev not in {item.sha for item in evidence.workers.values()})
         ):
             raise ValueError("revision is outside the available snapshots; use base_sha or a worker snapshot sha from git_evidence")
 
@@ -343,10 +364,7 @@ class DecisionCallRecorder:
                 "id": result.response_id,
                 "model": result.raw_model,
                 "provider": result.provider,
-                "answers": {
-                    qid: {"probabilities": values, "choice": choices.get(qid)}
-                    for qid, values in probabilities.items()
-                },
+                "answers": {qid: {"probabilities": values, "choice": choices.get(qid)} for qid, values in probabilities.items()},
                 "input_tokens": result.input_tokens,
                 "completion_tokens": result.completion_tokens,
                 "cost_usd": result.cost_usd,
@@ -433,8 +451,12 @@ class _ToolLoop:
 def _recent_steps(worker: _Worker) -> list[dict]:
     return [
         {
-            "step": row.step, "command": row.command[:160], "returncode": row.returncode, "is_test": row.is_test,
-            "diff_added": row.diff_added, "diff_deleted": row.diff_deleted,
+            "step": row.step,
+            "command": row.command[:160],
+            "returncode": row.returncode,
+            "is_test": row.is_test,
+            "diff_added": row.diff_added,
+            "diff_deleted": row.diff_deleted,
         }
         for row in list(worker.records)[-6:]
     ]
@@ -490,7 +512,9 @@ class AgentCoordinator:
         self._snapshot_repo = snapshot_repo
         self._openai = _OpenAIComplete(model, base_url, api_key, config.reasoning_effort)
         self._prompts = {
-            "opening-plan": OPENING_PLAN_PROMPT, "wake": WAKE_PROMPT, "spec-check": SPEC_CHECK_PROMPT,
+            "opening-plan": OPENING_PLAN_PROMPT,
+            "wake": WAKE_PROMPT,
+            "spec-check": SPEC_CHECK_PROMPT,
             "gate": GATE_INSTRUCTIONS,
         } | (config.prompts or {})
         self._prompt_ids = {name: prompt_id(name, self._prompts[name]) for name in ("opening-plan", "wake", "spec-check")}
@@ -551,7 +575,8 @@ class AgentCoordinator:
         timeout = max(1, math.ceil(deadline - time.monotonic()))
         output = _bounded_call(
             partial(git.read, name, args, evidence=evidence, timeout=timeout),
-            deadline, self._stop,
+            deadline,
+            self._stop,
         )
         if not output:
             rev12 = args.get("rev", git.base_sha)[:12]
@@ -598,11 +623,16 @@ class AgentCoordinator:
                 delay *= 2
 
     def _call_once(
-        self, messages: list[dict], tools: list[dict], phase: str, deadline: float, usage: Counter[str], attempt: int,
+        self,
+        messages: list[dict],
+        tools: list[dict],
+        phase: str,
+        deadline: float,
+        usage: Counter[str],
+        attempt: int,
     ) -> list[dict]:
         trace = (
-            partial(self._emit, _COORDINATOR, prompt_id=self._prompt_ids[phase], phase=phase, attempt=attempt)
-            if self.trajectory else None
+            partial(self._emit, _COORDINATOR, prompt_id=self._prompt_ids[phase], phase=phase, attempt=attempt) if self.trajectory else None
         )
         usage["calls"] += 1
         with self._ready:
@@ -613,10 +643,9 @@ class AgentCoordinator:
             if completion is not None:
                 return {"tool_calls": _bounded_call(lambda: completion(messages, tools), deadline, self._stop)}
             return _bounded_call(
-                lambda: self._openai.client.chat.completions.create(
-                    **request, timeout=max(0.01, deadline - time.monotonic())
-                ),
-                deadline, self._stop,
+                lambda: self._openai.client.chat.completions.create(**request, timeout=max(0.01, deadline - time.monotonic())),
+                deadline,
+                self._stop,
             )
 
         if completion is not None:
@@ -626,7 +655,8 @@ class AgentCoordinator:
         reported = response.usage
         if reported:
             tokens = dict(
-                prompt_tokens=reported.prompt_tokens or 0, completion_tokens=reported.completion_tokens or 0,
+                prompt_tokens=reported.prompt_tokens or 0,
+                completion_tokens=reported.completion_tokens or 0,
                 cached_tokens=getattr(getattr(reported, "prompt_tokens_details", None), "cached_tokens", None) or 0,
             )
             usage.update(tokens)
@@ -714,9 +744,13 @@ class AgentCoordinator:
                     result = f"Error: {exc}"
                 finally:
                     run.calls += counted
-                assistant["tool_calls"].append({
-                    "id": call_id, "type": "function", "function": {"name": name, "arguments": raw},
-                })
+                assistant["tool_calls"].append(
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": name, "arguments": raw},
+                    }
+                )
                 summary_args = " ".join(raw.splitlines())[:300]
                 run.summaries.append((len(run.turns), f"{name} {summary_args} -> {len(result)} chars"))
                 run.turns.append({"role": "tool", "tool_call_id": call_id, "content": result})
@@ -738,9 +772,14 @@ class AgentCoordinator:
             overrides = {"overrides_sha256": self._overrides_sha256, "overrides_schema": OVERRIDES_SCHEMA}
         config_json = json.dumps(asdict(self.config), sort_keys=True, separators=(",", ":"), allow_nan=False)
         self._emit(
-            _COORDINATOR, "agent_coordinator_start", run_id=self.bus.run_id, prompt_ids=self._prompt_ids,
-            reasoning_effort=self.config.reasoning_effort, max_retries=self.config.max_retries,
-            wake_budget=self.config.gate.wake_budget, config_sha256=sha256(config_json.encode("utf-8")).hexdigest(),
+            _COORDINATOR,
+            "agent_coordinator_start",
+            run_id=self.bus.run_id,
+            prompt_ids=self._prompt_ids,
+            reasoning_effort=self.config.reasoning_effort,
+            max_retries=self.config.max_retries,
+            wake_budget=self.config.gate.wake_budget,
+            config_sha256=sha256(config_json.encode("utf-8")).hexdigest(),
             **overrides,
         )
         start = self._clock()
@@ -763,8 +802,10 @@ class AgentCoordinator:
                                 if not isinstance(item, dict):
                                     continue
                                 lines = item.get("lines")
-                                if isinstance(lines, list) and lines and all(
-                                    line is None or isinstance(line, (str, int, float, bool)) for line in lines
+                                if (
+                                    isinstance(lines, list)
+                                    and lines
+                                    and all(line is None or isinstance(line, (str, int, float, bool)) for line in lines)
                                 ):
                                     plan_evidence[index] = {**item, "lines": "; ".join(str(line) for line in lines)}
                             args = {**args, "evidence": plan_evidence}
@@ -779,7 +820,8 @@ class AgentCoordinator:
                             raise ValueError(f"opening plan must cover the worker roster: expected {expected}, received {received}")
                         for aid in self.assignments:
                             self.bus.send(
-                                sender=_COORDINATOR, to=aid,
+                                sender=_COORDINATOR,
+                                to=aid,
                                 content=(
                                     "Proposed opening plan. Verify it against the code and send corrections to your teammate "
                                     f"and to coordinator.\n{to_json(plan)}"
@@ -793,15 +835,22 @@ class AgentCoordinator:
                     "opening-plan",
                     [
                         {"role": "system", "content": self._prompts["opening-plan"]},
-                        self._user({
-                            "roster": [asdict(a) for a in self.assignments.values()], "base_sha": git.base_sha,
-                            "tool_call_budget": self.config.opening_max_tool_calls,
-                            "reserved_tool_calls": self.config.opening_reserve,
-                        }),
+                        self._user(
+                            {
+                                "roster": [asdict(a) for a in self.assignments.values()],
+                                "base_sha": git.base_sha,
+                                "tool_call_budget": self.config.opening_max_tool_calls,
+                                "reserved_tool_calls": self.config.opening_reserve,
+                            }
+                        ),
                     ],
-                    run, tools=[*_READ_TOOLS, SUBMIT_PLAN_TOOL], finish=[SUBMIT_PLAN_TOOL],
-                    reserve=self.config.opening_reserve, deadline=deadline,
-                    max_calls=self.config.opening_max_tool_calls, execute=execute,
+                    run,
+                    tools=[*_READ_TOOLS, SUBMIT_PLAN_TOOL],
+                    finish=[SUBMIT_PLAN_TOOL],
+                    reserve=self.config.opening_reserve,
+                    deadline=deadline,
+                    max_calls=self.config.opening_max_tool_calls,
+                    execute=execute,
                 )
                 if self.opening_plan is not None:
                     outcome = "delivered"
@@ -809,12 +858,19 @@ class AgentCoordinator:
                 exit_reason = "error"
         self._opening_end = self._clock() - self._started
         self._opening = dict(
-            outcome=outcome, tool_calls=run.calls, seconds=self._clock() - start,
+            outcome=outcome,
+            tool_calls=run.calls,
+            seconds=self._clock() - start,
             plan_sha256=sha256(to_json(self.opening_plan).encode()).hexdigest() if self.opening_plan else None,
         )
         self._emit(
-            _COORDINATOR, "opening_plan", **self._opening, prompt_id=self._prompt_ids["opening-plan"],
-            plan=self.opening_plan, usage=dict(run.usage), exit_reason=exit_reason,
+            _COORDINATOR,
+            "opening_plan",
+            **self._opening,
+            prompt_id=self._prompt_ids["opening-plan"],
+            plan=self.opening_plan,
+            usage=dict(run.usage),
+            exit_reason=exit_reason,
         )
         return self.opening_plan
 
@@ -891,7 +947,9 @@ class AgentCoordinator:
             worker.steps += steps
             self._team_steps += steps
             self._signals(aid, signals)
-            if (steps and aid not in self._candidates
+            if (
+                steps
+                and aid not in self._candidates
                 and (self.config.gate.policy == "random" or worker.steps - worker.last_candidate_step >= self.config.gate.heartbeat_steps)
             ):
                 self._enqueue(aid, "heartbeat", [])
@@ -916,10 +974,14 @@ class AgentCoordinator:
             for message in inbox:
                 aid = message.get("from")
                 if aid in self.assignments:
-                    signals = [Signal(
-                        f"{aid}:PEER_MESSAGE:{self._signal_kinds['PEER_MESSAGE'] + 1}", "PEER_MESSAGE", "info",
-                        {"sender": aid, "bytes": len(message.get("content", "").encode())},
-                    )]
+                    signals = [
+                        Signal(
+                            f"{aid}:PEER_MESSAGE:{self._signal_kinds['PEER_MESSAGE'] + 1}",
+                            "PEER_MESSAGE",
+                            "info",
+                            {"sender": aid, "bytes": len(message.get("content", "").encode())},
+                        )
+                    ]
                     self._signals(aid, signals, kind="peer_message")
         if self.overlap_signals is not None:
             for signal in self.overlap_signals(self.evidence(), self._seen_overlaps):
@@ -933,42 +995,66 @@ class AgentCoordinator:
         aid = candidate.target
         worker = self._workers[aid]
         saved = self._last_started_worker.get(aid) if reserved else None
-        last_step, last_time = saved or (
-            (None, None) if reserved else (worker.last_wake_step, worker.last_wake_at)
-        )
+        last_step, last_time = saved or ((None, None) if reserved else (worker.last_wake_step, worker.last_wake_at))
         last_global = self._last_started_wake_at if reserved else self._last_wake_at
         step_gap = worker.steps - last_step if last_step is not None else None
         global_gap = now - last_global if last_global is not None else None
         remaining = self.config.gate.wake_budget - self._wake_count + int(reserved)
         target_remaining = self.config.gate.per_worker_wake_cap - worker.wake_count + int(reserved)
         eligible = (
-            remaining > 0 and target_remaining > 0 and worker.status == "running"
+            remaining > 0
+            and target_remaining > 0
+            and worker.status == "running"
             and (step_gap is None or step_gap >= self.config.gate.min_steps_between_wakes)
             and (global_gap is None or global_gap >= self.config.gate.min_seconds_between_wakes)
         )
         probe = worker.probe
         state = GateState(
-            target=aid, candidate_kind=candidate.kind, signals=candidate.signals, recent_steps=_recent_steps(worker),
-            diff=dict(files=len(probe.hunks) if probe else 0, added=probe.added if probe else 0,
-                      deleted=probe.deleted if probe else 0, unchanged_for_steps=worker.unchanged),
+            target=aid,
+            candidate_kind=candidate.kind,
+            signals=candidate.signals,
+            recent_steps=_recent_steps(worker),
+            diff=dict(
+                files=len(probe.hunks) if probe else 0,
+                added=probe.added if probe else 0,
+                deleted=probe.deleted if probe else 0,
+                unchanged_for_steps=worker.unchanged,
+            ),
             since_last_intervention=dict(
                 steps=step_gap if step_gap is not None else worker.steps,
                 seconds=now - (last_time if last_time is not None else self._started),
             ),
-            budget=dict(remaining=remaining, target_remaining=target_remaining,
-                        steps_remaining=max(0, (self.step_limit or 0) - worker.steps),
-                        seconds_remaining=max(0.0, (self.time_limit_s or 0.0) - (now - self._started))),
+            budget=dict(
+                remaining=remaining,
+                target_remaining=target_remaining,
+                steps_remaining=max(0, (self.step_limit or 0) - worker.steps),
+                seconds_remaining=max(0.0, (self.time_limit_s or 0.0) - (now - self._started)),
+            ),
             peers=[
                 dict(id=peer, status=info.status, steps=info.steps, active_signals=sorted({s.kind for _, s in info.signals}))
-                for peer, info in self._workers.items() if peer != aid
+                for peer, info in self._workers.items()
+                if peer != aid
             ],
         )
         return state, eligible
 
     def _budget_skip(self, candidate: _Candidate, state: GateState) -> GateDecision:
         return GateDecision(
-            candidate.id, candidate.kind, "SKIP", "NONE", candidate.target, [s.signal_id for s in candidate.signals],
-            "budget", None, None, None, 0.0, None, None, self._prompt_ids["gate"], state.budget["remaining"],
+            candidate.id,
+            candidate.kind,
+            "SKIP",
+            "NONE",
+            candidate.target,
+            [s.signal_id for s in candidate.signals],
+            "budget",
+            None,
+            None,
+            None,
+            0.0,
+            None,
+            None,
+            self._prompt_ids["gate"],
+            state.budget["remaining"],
         )
 
     def _gate_loop(self) -> None:
@@ -990,12 +1076,22 @@ class AgentCoordinator:
                 if self.config.gate.policy == "random":
                     gate = cast(ScheduledGatePolicy, self.gate)
                     evaluate = partial(
-                        gate.decide, state, now, candidate_id=candidate.id, target_step=target_step,
-                        target_status=target_status, team_step=candidate.team_step,
+                        gate.decide,
+                        state,
+                        now,
+                        candidate_id=candidate.id,
+                        target_step=target_step,
+                        target_status=target_status,
+                        team_step=candidate.team_step,
                     )
                 else:
                     evaluate = partial(
-                        self.gate.decide, state, now, candidate_id=candidate.id, target_step=target_step, target_status=target_status,
+                        self.gate.decide,
+                        state,
+                        now,
+                        candidate_id=candidate.id,
+                        target_step=target_step,
+                        target_status=target_status,
                     )
                 try:
                     decision = _bounded_call(evaluate, time.monotonic() + 11.0, self._stop)
@@ -1045,10 +1141,19 @@ class AgentCoordinator:
                 eligible = self._gate_state(wake.candidate, reserved=True)[1] if stale else worker.status == "running"
                 if not eligible:
                     self._emit(
-                        _COORDINATOR, "wake_end", run_id=self.bus.run_id, candidate_id=wake.candidate.id,
-                        candidate_ids=wake.decisions, signal_ids=wake.signal_ids, target=aid,
-                        outcome="stale" if stale else "finished", tool_calls=0, messages_sent=0, seconds=0.0,
-                        usage=_usage(), prompt_id=self._prompt_ids["wake"],
+                        _COORDINATOR,
+                        "wake_end",
+                        run_id=self.bus.run_id,
+                        candidate_id=wake.candidate.id,
+                        candidate_ids=wake.decisions,
+                        signal_ids=wake.signal_ids,
+                        target=aid,
+                        outcome="stale" if stale else "finished",
+                        tool_calls=0,
+                        messages_sent=0,
+                        seconds=0.0,
+                        usage=_usage(),
+                        prompt_id=self._prompt_ids["wake"],
                     )
                     continue
                 self._last_started_worker[aid] = (worker.steps, now)
@@ -1062,8 +1167,11 @@ class AgentCoordinator:
                 "roster": [asdict(a) for a in self.assignments.values()],
                 "opening_plan": asdict(self.opening_plan) if self.opening_plan else None,
                 "workers": {
-                    aid: dict(status=worker.status, recent_steps=_recent_steps(worker),
-                              active_signals=[asdict(signal) for _, signal in worker.signals])
+                    aid: dict(
+                        status=worker.status,
+                        recent_steps=_recent_steps(worker),
+                        active_signals=[asdict(signal) for _, signal in worker.signals],
+                    )
                     for aid, worker in self._workers.items()
                 },
                 "git_evidence": evidence.metadata(),
@@ -1078,8 +1186,12 @@ class AgentCoordinator:
         deadline = time.monotonic() + self.config.wake_time_limit_s
         outcome = "error"
         event = dict(
-            run_id=self.bus.run_id, target=target, candidate_id=wake.candidate.id, candidate_ids=wake.decisions,
-            signal_ids=wake.signal_ids, prompt_id=self._prompt_ids["wake"],
+            run_id=self.bus.run_id,
+            target=target,
+            candidate_id=wake.candidate.id,
+            candidate_ids=wake.decisions,
+            signal_ids=wake.signal_ids,
+            prompt_id=self._prompt_ids["wake"],
         )
 
         def execute(name: str, args: dict) -> tuple[str, bool]:
@@ -1111,18 +1223,26 @@ class AgentCoordinator:
                 self._history[index]["content"] = summary
             messages = [
                 {"role": "system", "content": self._prompts["wake"]},
-                self._user({
-                    "opening_plan": asdict(self.opening_plan) if self.opening_plan else None,
-                    "tool_call_budget": self.config.wake_max_tool_calls,
-                    "reserved_tool_calls": self.config.wake_reserve,
-                }),
+                self._user(
+                    {
+                        "opening_plan": asdict(self.opening_plan) if self.opening_plan else None,
+                        "tool_call_budget": self.config.wake_max_tool_calls,
+                        "reserved_tool_calls": self.config.wake_reserve,
+                    }
+                ),
                 *self._history,
                 self._user(observation),
             ]
             exit_reason = self._run_tools(
-                "wake", messages, run, tools=[*_READ_TOOLS, SEND_MESSAGE_TOOL, END_WAKE_TOOL],
-                finish=[SEND_MESSAGE_TOOL, END_WAKE_TOOL], reserve=self.config.wake_reserve, deadline=deadline,
-                max_calls=self.config.wake_max_tool_calls, execute=execute,
+                "wake",
+                messages,
+                run,
+                tools=[*_READ_TOOLS, SEND_MESSAGE_TOOL, END_WAKE_TOOL],
+                finish=[SEND_MESSAGE_TOOL, END_WAKE_TOOL],
+                reserve=self.config.wake_reserve,
+                deadline=deadline,
+                max_calls=self.config.wake_max_tool_calls,
+                execute=execute,
             )
             if exit_reason == "done":
                 outcome = "ended"
@@ -1144,20 +1264,27 @@ class AgentCoordinator:
             seconds = self._clock() - started
             with self._ready:
                 self._wake_results.append((run.calls, run.sent, seconds))
-            self._emit(_COORDINATOR, "wake_end", **event, outcome=outcome, tool_calls=run.calls, messages_sent=run.sent, seconds=seconds,
-                       usage=_usage() | dict(run.usage))
+            self._emit(
+                _COORDINATOR,
+                "wake_end",
+                **event,
+                outcome=outcome,
+                tool_calls=run.calls,
+                messages_sent=run.sent,
+                seconds=seconds,
+                usage=_usage() | dict(run.usage),
+            )
 
     def _freeze_diff(self, env: Environment) -> str:
         base = getattr(env, "_base_commit", "") or "HEAD"
         diff = "git diff --binary --no-ext-diff --no-textconv --no-color"
         emit_untracked = (
-            f'for path do {diff} --no-index -- /dev/null "$path"; status=$?; '
-            'if [ "$status" -gt 1 ]; then exit "$status"; fi; done'
+            f'for path do {diff} --no-index -- /dev/null "$path"; status=$?; if [ "$status" -gt 1 ]; then exit "$status"; fi; done'
         )
         command = (
             f"{diff} {shlex.quote(base)} -- && "
-            'untracked=$(git ls-files --others --exclude-standard -z | '
-            f'xargs -0 sh -c {shlex.quote(emit_untracked)} sh) && '
+            "untracked=$(git ls-files --others --exclude-standard -z | "
+            f"xargs -0 sh -c {shlex.quote(emit_untracked)} sh) && "
             'if [ -n "$untracked" ]; then printf "%s\\n" "$untracked"; fi'
         )
         result = env.execute("bash -o pipefail -c " + shlex.quote(command), timeout=60)
@@ -1178,13 +1305,18 @@ class AgentCoordinator:
 
         peers = [self._feature(assign) for peer, assign in self.assignments.items() if peer != aid] if self.presub_merge else []
         observation = dict(
-            feature=feature, teammate_features=peers, frozen_diff=_clip(frozen, 12000),
+            feature=feature,
+            teammate_features=peers,
+            frozen_diff=_clip(frozen, 12000),
             opening_plan=asdict(self.opening_plan) if self.opening_plan else None,
         )
         try:
             calls = self._call(
                 [{"role": "system", "content": self._prompts["spec-check"]}, self._user(observation)],
-                [SPEC_VERDICT_TOOL], "spec-check", time.monotonic() + self.config.spec_check_time_limit_s, used,
+                [SPEC_VERDICT_TOOL],
+                "spec-check",
+                time.monotonic() + self.config.spec_check_time_limit_s,
+                used,
             )
             if len(calls) != 1:
                 raise ValueError("expected exactly one spec verdict")
@@ -1220,16 +1352,25 @@ class AgentCoordinator:
                 if verdict.verdict == "REJECT":
                     self._spec_rejections[aid] += 1
             self._emit(
-                _COORDINATOR, "spec_check", target=aid, frozen_diff_sha256=frozen_sha, prompt_id=self._prompt_ids["spec-check"],
-                **asdict(verdict), usage=_usage() | dict(used),
+                _COORDINATOR,
+                "spec_check",
+                target=aid,
+                frozen_diff_sha256=frozen_sha,
+                prompt_id=self._prompt_ids["spec-check"],
+                **asdict(verdict),
+                usage=_usage() | dict(used),
             )
             if verdict.verdict != "REJECT":
                 return None
-            return "\n".join([
-                "SPEC_CHECK_REJECTED",
-                *(f"- {f.kind} (feature {f.feature_id})" + (f" {f.path}" if f.path else "") + (f": {f.quote}" if f.quote else "")
-                  for f in verdict.findings),
-            ])
+            return "\n".join(
+                [
+                    "SPEC_CHECK_REJECTED",
+                    *(
+                        f"- {f.kind} (feature {f.feature_id})" + (f" {f.path}" if f.path else "") + (f": {f.quote}" if f.quote else "")
+                        for f in verdict.findings
+                    ),
+                ]
+            )
 
     def submit_attempt(self, aid: str, error: str | None) -> None:
         signals = self.trackers[aid].submit_attempt(error)
@@ -1250,48 +1391,67 @@ class AgentCoordinator:
                 "schema": AGENT_COORDINATOR_METRICS_SCHEMA,
                 "config": {
                     "gate": {
-                        "policy": gate.policy, "model": gate.model, "base_url": _safe_base_url(gate.base_url),
-                        "wake_threshold": gate.wake_threshold, "timeout_s": gate.timeout_s,
-                        "wake_budget": gate.wake_budget, "per_worker_wake_cap": gate.per_worker_wake_cap,
+                        "policy": gate.policy,
+                        "model": gate.model,
+                        "base_url": _safe_base_url(gate.base_url),
+                        "wake_threshold": gate.wake_threshold,
+                        "timeout_s": gate.timeout_s,
+                        "wake_budget": gate.wake_budget,
+                        "per_worker_wake_cap": gate.per_worker_wake_cap,
                     },
-                    "opening": self.config.opening, "spec_check": self.config.spec_check, "prompt_ids": dict(self._prompt_ids),
+                    "opening": self.config.opening,
+                    "spec_check": self.config.spec_check,
+                    "prompt_ids": dict(self._prompt_ids),
                 },
                 "opening": dict(self._opening),
                 "signals": {"by_kind": dict(self._signal_kinds), "by_worker": dict(self._signal_workers)},
                 "gate": {
-                    "candidates": len(decisions), "wake": sum(row.decision == "WAKE" for row in decisions),
+                    "candidates": len(decisions),
+                    "wake": sum(row.decision == "WAKE" for row in decisions),
                     "skip": sum(row.decision == "SKIP" for row in decisions),
-                    "by_reason": dict(Counter(row.reason_code for row in decisions)), "by_source": dict(sources),
+                    "by_reason": dict(Counter(row.reason_code for row in decisions)),
+                    "by_source": dict(sources),
                     "by_candidate_kind": dict(Counter(row.candidate_kind for row in decisions)),
-                    "model_calls": model_calls, "fallbacks": dict(fallbacks),
+                    "model_calls": model_calls,
+                    "fallbacks": dict(fallbacks),
                     "p_wake": dict(n=len(p_wake), mean=sum(p_wake) / len(p_wake) if p_wake else None, **_percentiles(p_wake, 50, 90)),
                     "latency_ms": _percentiles([row.latency_ms for row in decisions], 50, 95),
-                    "budget": gate.wake_budget, "budget_remaining": gate.wake_budget - self._wake_count,
+                    "budget": gate.wake_budget,
+                    "budget_remaining": gate.wake_budget - self._wake_count,
                     "random_planned": gate.random_wakes if gate.policy == "random" else None,
                     "random_unused": max(0, (gate.random_wakes or 0) - random_wakes) if gate.policy == "random" else None,
                 },
                 "wakes": {
-                    "total": len(self._wake_results), "tool_calls": sum(row[0] for row in self._wake_results),
+                    "total": len(self._wake_results),
+                    "tool_calls": sum(row[0] for row in self._wake_results),
                     "messages_sent": sum(row[1] for row in self._wake_results),
                     "seconds": _percentiles([row[2] for row in self._wake_results], 50, 95),
                 },
                 "spec_check": {
-                    "checked": self._spec_outcomes.total(), "accepted": self._spec_outcomes["ACCEPT"],
-                    "rejected": self._spec_outcomes["REJECT"], "errors": self._spec_outcomes["ERROR"],
+                    "checked": self._spec_outcomes.total(),
+                    "accepted": self._spec_outcomes["ACCEPT"],
+                    "rejected": self._spec_outcomes["REJECT"],
+                    "errors": self._spec_outcomes["ERROR"],
                 },
-                "probe": dict(calls=len(self._probes), errors=sum(row[1] for row in self._probes),
-                              latency_ms=_percentiles([row[0] for row in self._probes], 50, 95)),
+                "probe": dict(
+                    calls=len(self._probes),
+                    errors=sum(row[1] for row in self._probes),
+                    latency_ms=_percentiles([row[0] for row in self._probes], 50, 95),
+                ),
                 "usage": {
                     _COORDINATOR: dict(self._system2_usage),
                     _GATE: {
-                        "calls": model_calls, "prompt_tokens": sum(row.input_tokens or 0 for row in decisions),
-                        "cached_tokens": 0, "completion_tokens": sum(row.completion_tokens or 0 for row in decisions),
+                        "calls": model_calls,
+                        "prompt_tokens": sum(row.input_tokens or 0 for row in decisions),
+                        "cached_tokens": 0,
+                        "completion_tokens": sum(row.completion_tokens or 0 for row in decisions),
                         "reported_cost_usd": self.decision_recorder.reported_cost_usd if self.decision_recorder else 0.0,
                     },
                 },
                 "team_worker_steps": self._team_steps,
                 "timeline": {
-                    "opening_end_s": self._opening_end, "first_worker_edit_s": dict(self._first_edit),
+                    "opening_end_s": self._opening_end,
+                    "first_worker_edit_s": dict(self._first_edit),
                     "worker_end_s": dict(self._worker_end),
                 },
             }
@@ -1354,8 +1514,20 @@ class AgentCoordinatorPoller:
 
 
 def composed_completion_gate(
-    coordinator: AgentCoordinator, aid: str, base: Callable[[Environment], str | None] | None = None,
+    coordinator: AgentCoordinator,
+    aid: str,
+    base: Callable[[Environment], str | None] | None = None,
 ) -> Callable[[Environment], str | None]:
+    from cooperagents.presub_merge import PresubMergeGate
+
+    if isinstance(base, PresubMergeGate):
+
+        def postcheck(env: Environment, error: str | None) -> str | None:
+            coordinator.submit_attempt(aid, error)
+            return error if error is not None else coordinator.spec_check(aid, env)
+
+        return base.with_postcheck(postcheck)
+
     def composed(env: Environment) -> str | None:
         error = base(env) if base is not None else None
         coordinator.submit_attempt(aid, error)

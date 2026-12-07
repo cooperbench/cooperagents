@@ -511,3 +511,12 @@ to the allowlist in a separate reviewed change. These scripts they are never a r
 A hard kill can leave orphaned node-local staging directories. Consumers require
 the completed persistent manifest plus locator and never scan staging for inputs.
 Reclaim such orphans only after confirming that their writer job has terminated.
+
+### Pre-submission merge policies
+
+With `--presub-merge --presub-merge-policy v1`, the last worker to submit after
+its peers finish merges their final snapshots. The default policy is v0. Under v1,
+metric A uses the last worker's independent pre-merge patch, while B uses the
+single merged tree; neither v1 A nor v1 B is comparable to its v0 counterpart.
+Terminal conflicts count as B failures, and three-way fallback results should be
+reported separately.
