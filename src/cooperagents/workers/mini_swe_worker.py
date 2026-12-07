@@ -20,7 +20,7 @@ import re
 from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
 
@@ -409,6 +409,8 @@ def run_mini_swe_agent(
     repair_input: RepairInput | None = None,
     completion: CompletionBinding | None = None,
     on_start: Callable[[DefaultAgent], None] | None = None,
+    context_policy: Literal["v0", "v1"] = "v0",
+    context_window: int | None = None,
 ) -> AgentResult:
     """Run one mini-swe DefaultAgent on the shared ``env``; return an AgentResult.
 
@@ -446,7 +448,8 @@ def run_mini_swe_agent(
     model.trace = trace
     if trace is not None:
         trace(
-            "agent_start", role=role, feature_id=feature_id, task=task, model=model_name, step_limit=step_limit, time_limit_s=time_limit_s
+            "agent_start", role=role, feature_id=feature_id, task=task, model=model_name, step_limit=step_limit, time_limit_s=time_limit_s,
+            context_policy=context_policy, context_window=context_window,
         )
     import time as _time  # noqa: E402 - also imported below; needed before first use
 
@@ -514,6 +517,8 @@ def run_mini_swe_agent(
         step_limit=step_limit,
         cost_limit=cost_limit,
         compaction_token_trigger=cfg.get("compaction_token_trigger", 28000),
+        context_policy=context_policy,
+        context_window=context_window,
         comm=comm,
     )
     if repair_input is not None:

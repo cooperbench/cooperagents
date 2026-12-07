@@ -4,6 +4,7 @@ or https://minimal-agent.com for a tutorial on the basic building principles.
 
 import json
 import logging
+import math
 import re
 import traceback
 import typing
@@ -11,7 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from jinja2 import StrictUndefined, Template
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from cooperagents.vendor.mini_swe import Environment, Model, __version__
 from cooperagents.vendor.mini_swe.exceptions import InterruptAgentFlow, LimitsExceeded
@@ -40,6 +41,13 @@ class AgentConfig(BaseModel):
     """Compact when prompt token count exceeds this threshold."""
     compaction_keep_recent_turns: int = 2
     """Number of recent assistant turns to keep verbatim after compaction."""
+    context_policy: typing.Literal["v0", "v1"] = "v0"
+    """v0: summarize all but the last turns at ``compaction_token_trigger``.
+    v1: ante-style folding at 0.6 x ``context_window`` (anchors + summary + token-budgeted tail)."""
+    context_window: int | None = None
+    """Model context window in tokens; required by ``context_policy="v1"``."""
+    compaction_summary_max_tokens: int = 16384
+    """Output cap of the v1 summary call (v0 summary calls are uncapped)."""
     wall_deadline: float | None = None
     """Unix timestamp after which the run must stop. Checked at query()
     entry as well as at action execution: an agent whose model calls hang or
@@ -121,6 +129,38 @@ class AgentConfig(BaseModel):
         "no preamble."
     )
     """Prompt appended to conversation history when requesting a summary."""
+
+    @model_validator(mode="after")
+    def _check_context_policy(self) -> "AgentConfig":
+        if self.context_policy == "v1" and (self.context_window is None or self.context_window <= 0):
+            raise ValueError('context_policy="v1" requires a positive context_window')
+        if self.compaction_summary_max_tokens <= 0:
+            raise ValueError("compaction_summary_max_tokens must be positive")
+        return self
+
+
+_V1_TRIGGER_RATIO = 0.6
+_V1_BUDGET_RATIO = 0.25  # tail and anchor budgets, as a fraction of the window
+_V1_CHARS_PER_TOKEN = 3.5
+_V1_CONTINUATION = (
+    "This session is being continued from a previous conversation that ran out of context. "
+    "The summary below covers the earlier portion of the conversation.\n\n"
+)
+
+
+def _estimate_tokens(message: dict) -> int:
+    chars = len(str(message.get("content") or ""))
+    chars += sum(len(json.dumps(tc, default=str)) for tc in message.get("tool_calls") or [])
+    return math.ceil(chars / _V1_CHARS_PER_TOKEN)
+
+
+def _is_anchor(message: dict) -> bool:
+    extra = message.get("extra") or {}
+    return (
+        message.get("role") == "user"
+        and extra.get("interrupt_type") != "FormatError"
+        and not extra.get("summary")  # an earlier v1 summary is re-summarized, not kept verbatim
+    )
 
 
 class DefaultAgent:
@@ -380,6 +420,78 @@ class DefaultAgent:
             f"({len(old_turns)} messages summarized, {len(recent_turns)} kept)"
         )
 
+    def _v1_trigger(self) -> int:
+        return math.ceil(_V1_TRIGGER_RATIO * typing.cast(int, self.config.context_window))
+
+    def _should_compact_v1(self) -> bool:
+        return self.config.compaction_enabled and self._last_prompt_tokens >= self._v1_trigger()
+
+    @staticmethod
+    def _v1_tail_start(conversation: list[dict], budget: int) -> int:
+        """Earliest index whose suffix fits ``budget`` estimated tokens and does not
+        start with a tool result orphaned from its assistant tool call."""
+        start, used = len(conversation), 0
+        while start > 0 and used + _estimate_tokens(conversation[start - 1]) <= budget:
+            start -= 1
+            used += _estimate_tokens(conversation[start])
+        while start < len(conversation) and conversation[start].get("role") == "tool":
+            start += 1
+        return start
+
+    def _compact_messages_v1(self) -> None:
+        """Ante-style fold: [system, task] + user anchors + summary + recent tail."""
+        summarize_fn = getattr(self.model, "summarize_context", None)
+        if not callable(summarize_fn):
+            self.log("Model does not support summarize_context, skipping compaction")
+            return
+
+        budget = int(_V1_BUDGET_RATIO * typing.cast(int, self.config.context_window))
+        prefix = self.messages[:2]  # system + task
+        conversation = self.messages[2:]
+        cut = self._v1_tail_start(conversation, budget)
+        old_turns = conversation[:cut]
+        tail = conversation[cut:]
+        if not old_turns:
+            return
+
+        anchors = [m for m in old_turns if _is_anchor(m)]
+        while anchors and sum(map(_estimate_tokens, anchors)) > budget:
+            anchors.pop(0)  # demoted: only the summary (which sees all old turns) keeps it
+
+        self._close_current_segment("solver")
+
+        summarizer_input = prefix + old_turns
+        summary_msg = summarize_fn(
+            summarizer_input,
+            summary_prompt=self.config.compaction_summary_prompt,
+            max_tokens=self.config.compaction_summary_max_tokens,
+        )
+        self._segments.append(
+            {
+                "kind": "summarizer",
+                "messages": [
+                    *[{k: v for k, v in m.items() if k != "extra"} for m in summarizer_input],
+                    {"role": "user", "content": self.config.compaction_summary_prompt},
+                    summary_msg,
+                ],
+            }
+        )
+        summary = {
+            **summary_msg,
+            "role": "user",
+            "content": _V1_CONTINUATION + (summary_msg.get("content") or ""),
+            "extra": {**(summary_msg.get("extra") or {}), "summary": True},
+        }
+
+        self.messages = prefix + anchors + [summary] + tail
+        if self.trace is not None:
+            self.trace("context", messages=self.messages, reason="compaction")
+        self._compaction_count += 1
+        self.log(
+            f"Compaction v1 #{self._compaction_count}: {self._last_prompt_tokens} prompt tokens -> compacted "
+            f"({len(old_turns)} messages summarized, {len(anchors)} anchors, {len(tail)} kept)"
+        )
+
     def query(self) -> dict:
         """Query the model and return model messages. Override to add hooks."""
         import time as _time
@@ -399,9 +511,10 @@ class DefaultAgent:
                     "extra": {"exit_status": "LimitsExceeded", "submission": ""},
                 }
             )
-        if self._should_compact():
+        v1 = self.config.context_policy == "v1"
+        if self._should_compact_v1() if v1 else self._should_compact():
             try:
-                self._compact_messages()
+                self._compact_messages_v1() if v1 else self._compact_messages()
             except Exception as e:  # noqa: BLE001
                 # The summarizer call sends prefix + all old turns; when a
                 # single giant observation has already blown past the window,
@@ -414,7 +527,8 @@ class DefaultAgent:
                     raise
                 self._emergency_truncate()
         coordinator = getattr(self, "coordinator", None)
-        if coordinator is not None and coordinator.coordination_mode != "direct":
+        # v1 keeps the user anchors (incl. delivered chat) verbatim, so it skips the restore.
+        if coordinator is not None and coordinator.coordination_mode != "direct" and not v1:
             if getattr(self, "_restored_compaction", 0) != self._compaction_count:
                 coordinator.restore_context(self.agent_id, self)
                 self._restored_compaction = self._compaction_count

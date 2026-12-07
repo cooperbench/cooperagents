@@ -40,7 +40,7 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from cooperagents.agent import Agent
 from cooperagents.agent_coordination_types import AgentComplete, AgentCoordinatorConfig, DecisionComplete
@@ -2097,7 +2097,15 @@ class UnifiedHarness:
         agent_coordinator_complete: AgentComplete | None = None,
         agent_gate_complete: DecisionComplete | None = None,
         agent_overrides_sha256: str | None = None,
+        context_policy: Literal["v0", "v1"] = "v0",
+        context_window: int | None = None,
     ) -> None:
+        if context_policy not in ("v0", "v1"):
+            raise ValueError(f"Unknown context policy: {context_policy}")
+        if context_policy == "v1" and (context_window is None or context_window <= 0):
+            raise ValueError("context policy v1 requires a positive context window")
+        self.context_policy = context_policy
+        self.context_window = context_window
         if coordinator_complete is not None and not callable(coordinator_complete):
             raise TypeError("coordinator_complete must be callable")
         if agent_coordinator_complete is not None and not callable(agent_coordinator_complete):
@@ -2271,6 +2279,8 @@ class UnifiedHarness:
                     completion=self.repair_completion if role == "integrator" else self.worker_completion,
                     completion_gate=completion_gate if completion_gate is not None else spec.completion_gate,
                     trace=partial(self.trajectory.emit, agent_id) if self.trajectory else None,
+                    context_policy=self.context_policy,
+                    context_window=self.context_window,
                 )
             agent = Agent(
                 agent_id=agent_id,
@@ -3028,6 +3038,8 @@ class UnifiedHarness:
                 guard_git=spec.guard_git,
                 temperature=spec.temperature,
                 completion=self.repair_completion if role == "integrator" else None,
+                context_policy=self.context_policy,
+                context_window=self.context_window,
             )
         if llm is None:
             raise ValueError("builtin worker requires an LLM client")
