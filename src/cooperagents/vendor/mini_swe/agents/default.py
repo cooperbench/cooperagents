@@ -130,6 +130,29 @@ class AgentConfig(BaseModel):
     )
     """Prompt appended to conversation history when requesting a summary."""
 
+    compaction_summary_prompt_v1: str = (
+        "Write a handoff for a successor agent. The conversation above is being replaced by your handoff; "
+        "the successor continues the work with it, any user messages preserved verbatim alongside it, "
+        "and everything newer than what you can see, also verbatim.\n\n"
+        "Point to files and other recoverable sources rather than transcribing them. Spend the words on what "
+        "cannot be recovered by looking: the user's intent and corrections, the decisions and the reasoning "
+        "behind them, and the findings and uncertainties that took work to reach.\n\n"
+        "Distinguish confirmed findings from hypotheses. Record what was changed, what was executed, and what "
+        "was verified. Preserve pending job identifiers, status/output paths, and unknown outcomes.\n\n"
+        "Structure it as:\n"
+        "**Goal:** what the user asked for, in their own terms: intent, constraints, every correction, and "
+        "every direction they rejected.\n"
+        "**Done:** what is complete and how it was verified.\n"
+        "**Learned & decided:** findings and decisions with the reasoning that still matters, including what "
+        "was rejected and why, so it is not proposed again.\n"
+        "**Index:** where things are: exact file paths, identifiers, commands, branches, URLs, and the short "
+        "error messages that matter. Pointers, not contents.\n"
+        "**In progress:** what was underway at the cut, and its exact state.\n"
+        "**Next:** the immediate next steps, in order.\n\n"
+        "Output only the handoff."
+    )
+    """Handoff prompt used only by v1 compaction."""
+
     @model_validator(mode="after")
     def _check_context_policy(self) -> "AgentConfig":
         if self.context_policy == "v1" and (self.context_window is None or self.context_window <= 0):
@@ -140,7 +163,7 @@ class AgentConfig(BaseModel):
 
 
 _V1_TRIGGER_RATIO = 0.6
-_V1_BUDGET_RATIO = 0.25  # tail and anchor budgets, as a fraction of the window
+_V1_BUDGET_RATIO = 0.25  # tail and anchor budgets, as a fraction of the trigger
 _V1_CHARS_PER_TOKEN = 3.5
 _V1_CONTINUATION = (
     "This session is being continued from a previous conversation that ran out of context. "
@@ -445,7 +468,7 @@ class DefaultAgent:
             self.log("Model does not support summarize_context, skipping compaction")
             return
 
-        budget = int(_V1_BUDGET_RATIO * typing.cast(int, self.config.context_window))
+        budget = int(_V1_BUDGET_RATIO * self._v1_trigger())
         prefix = self.messages[:2]  # system + task
         conversation = self.messages[2:]
         cut = self._v1_tail_start(conversation, budget)
@@ -463,7 +486,7 @@ class DefaultAgent:
         summarizer_input = prefix + old_turns
         summary_msg = summarize_fn(
             summarizer_input,
-            summary_prompt=self.config.compaction_summary_prompt,
+            summary_prompt=self.config.compaction_summary_prompt_v1,
             max_tokens=self.config.compaction_summary_max_tokens,
         )
         self._segments.append(
@@ -471,7 +494,7 @@ class DefaultAgent:
                 "kind": "summarizer",
                 "messages": [
                     *[{k: v for k, v in m.items() if k != "extra"} for m in summarizer_input],
-                    {"role": "user", "content": self.config.compaction_summary_prompt},
+                    {"role": "user", "content": self.config.compaction_summary_prompt_v1},
                     summary_msg,
                 ],
             }

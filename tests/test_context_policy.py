@@ -19,6 +19,7 @@ class FakeModel:
     def __init__(self, prompt_tokens: int = 10):
         self.prompt_tokens = prompt_tokens
         self.summaries: list[dict] = []
+        self.summary_prompts: list[str] = []
 
     def format_message(self, **kwargs):
         return kwargs
@@ -30,6 +31,7 @@ class FakeModel:
         return {"role": "assistant", "content": "next", "extra": {"response": {"usage": {"prompt_tokens": self.prompt_tokens}}}}
 
     def summarize_context(self, messages, summary_prompt, **kwargs):
+        self.summary_prompts.append(summary_prompt)
         self.summaries.append({"messages": json.loads(json.dumps(messages)), "kwargs": kwargs})
         return {"role": "assistant", "content": "SUMMARY", "extra": {"summary": True}}
 
@@ -145,7 +147,7 @@ def test_v1_tail_never_starts_at_orphan_tool_and_fits_budget(window):
     summary_at = next(i for i, m in enumerate(agent.messages) if m.get("extra", {}).get("summary"))
     tail = agent.messages[summary_at + 1 :]
     assert not tail or tail[0]["role"] != "tool"
-    assert sum(map(_estimate_tokens, tail)) <= int(0.25 * window)
+    assert sum(map(_estimate_tokens, tail)) <= int(0.25 * math.ceil(0.6 * window))
     assert tail == before[len(before) - len(tail) :]  # verbatim suffix
 
 
@@ -168,11 +170,33 @@ def test_v1_result_layout_anchors_and_summary():
 
 def test_v1_demotes_oldest_anchors_over_budget():
     agent, _, _ = make_agent(prompt_tokens=400, context_policy="v1", context_window=400)
-    long = "y" * 200  # ~58 tokens each; anchor budget is 100
-    agent.messages = history(10)[:2] + [{"role": "user", "content": f"a{i} {long}"} for i in range(3)] + history(10)[2:]
+    long = "y" * 100  # ~30 tokens each; anchor budget is 60
+    agent.messages = history(10)[:2] + [{"role": "user", "content": f"a{i} {long}"} for i in range(3)]
+    agent.messages += [{"role": "assistant", "content": "x" * 300}, {"role": "assistant", "content": "tail"}]
     agent._compact_messages_v1()
     anchors = [m for m in agent.messages[2:] if m["content"].startswith("a")]
-    assert [m["content"][:2] for m in anchors] == ["a2"]
+    assert [m["content"][:2] for m in anchors] == ["a1", "a2"]
+
+
+def test_v1_budget_is_quarter_of_trigger(monkeypatch):
+    agent, _, _ = make_agent(prompt_tokens=WINDOW, context_policy="v1", context_window=WINDOW)
+    budgets = []
+    monkeypatch.setattr(agent, "_v1_tail_start", lambda conversation, budget: budgets.append(budget) or len(conversation))
+    agent._compact_messages_v1()
+    assert budgets == [39321]  # floor(0.25 * ceil(0.6 * 262144))
+
+
+def test_compaction_uses_policy_specific_prompt():
+    v0, model0, _ = make_agent(prompt_tokens=30000, compaction_token_trigger=28000)
+    v0._compact_messages()
+    v1, model1, _ = fold(1200, big=200)
+    prompt = model1.summary_prompts[0]
+    assert model0.summary_prompts == [v0.config.compaction_summary_prompt]
+    assert prompt == v1.config.compaction_summary_prompt_v1
+    assert v1._segments[-1]["messages"][-2]["content"] == prompt
+    assert prompt != model0.summary_prompts[0]
+    assert all(f"**{heading}:**" in prompt for heading in ("Goal", "Done", "Learned & decided", "Index", "In progress", "Next"))
+    assert "/compact" not in prompt and "[result cleared" not in prompt
 
 
 def test_v1_second_fold_resummarizes_previous_summary():
