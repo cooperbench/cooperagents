@@ -262,6 +262,10 @@ git clone https://github.com/cooperbench/CooperBench.git ~/CooperBench
 # Ubuntu 20.04 (has conda): run without sudo after `conda activate pytorch`
 cd ~/cooperagents
 sudo /home/ubuntu/.local/bin/uv pip install --system -e ".[mini]"
+
+# Install CooperBench (needed for the cooperbench CLI and opencode adapter)
+cd ~/CooperBench
+uv sync
 ```
 
 **AMI differences**
@@ -270,6 +274,8 @@ sudo /home/ubuntu/.local/bin/uv pip install --system -e ".[mini]"
 |---|---|---|
 | Ubuntu 22.04 DLAMI | System Python 3.12 (no conda) | `sudo /home/ubuntu/.local/bin/uv pip install --system -e ".[mini]"` |
 | Ubuntu 20.04 DLAMI | conda `pytorch` env | `conda activate pytorch && uv pip install --system -e ".[mini]"` |
+
+`cooperbench` is invoked via `uv run cooperbench` (uses CooperBench's own virtualenv) rather than installed system-wide.
 
 ---
 
@@ -364,25 +370,40 @@ Stop any previously running vLLM container first:
 docker stop $(docker ps -q --filter "publish=8000") 2>/dev/null || true
 ```
 
-Run the server. The `--entrypoint bash` wrapper upgrades transformers to support the `qwen3_5` architecture before starting (required because vllm:v0.19.0 ships with transformers 4.x which does not recognize this model type):
+Run the server from a mounted launch script. The script keeps the `--limit-mm-per-prompt` JSON value under a single shell quoting layer so argparse receives valid JSON (passing it inline through `bash -c "..."` splits the double-quotes before argparse sees them). The script also upgrades transformers to support the `qwen3_5` architecture before starting (vllm:v0.19.0 ships with transformers 4.x, which does not recognize this model type).
+
+First write the launch script on the host. The quoted `'EOF'` prevents host-side expansion, and the single quotes around the JSON are the only quoting layer:
+
+```bash
+cat > ~/vllm_launch.sh << 'EOF'
+#!/bin/bash
+set -e
+pip install 'transformers>=5.0' --force-reinstall -q
+python3 -m vllm.entrypoints.openai.api_server \
+  --model /models/Qwen3.8-27B \
+  --served-model-name Qwen3.8-27B \
+  --tensor-parallel-size 8 \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_xml \
+  --max-model-len 262144 \
+  --limit-mm-per-prompt '{"image": 0, "video": 0}' \
+  --host 0.0.0.0 \
+  --port 8000
+EOF
+```
+
+Then run the container, mounting the script:
 
 ```bash
 docker run --gpus all \
   -v ~/models:/models \
-  -p 8000:8000 \
+  -v ~/vllm_launch.sh:/vllm_launch.sh \
+  --network host \
   --ipc=host \
   -e CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
   --entrypoint bash \
   vllm/vllm-openai:v0.19.0 \
-  -c "pip install 'transformers>=5.0' --force-reinstall -q && \
-      python3 -m vllm.entrypoints.openai.api_server \
-        --model /models/Qwen3.8-27B \
-        --served-model-name Qwen3.8-27B \
-        --tensor-parallel-size 8 \
-        --enable-auto-tool-choice \
-        --tool-call-parser qwen3_xml \
-        --max-model-len 262144 \
-        --port 8000"
+  /vllm_launch.sh
 ```
 
 Wait for `Application startup complete.` (3–5 minutes including the transformers install), then verify:
@@ -390,6 +411,10 @@ Wait for `Application startup complete.` (3–5 minutes including the transforme
 ```bash
 curl http://localhost:8000/v1/models
 ```
+
+A `curl: libcurl.so.4: no version information available` warning can precede the JSON response (conda's libcurl against the system `curl` binary); the JSON body confirms the server is up.
+
+**Troubleshooting**: If a worker crashes during startup profiling with `ValueError: Found 1 <|image_pad|> tokens in the text but no images were passed`, vLLM is loading the model on its multimodal path. The transformers 5.x processor inserts an `<|image_pad|>` placeholder during memory profiling and fails validation when no image is passed. The `--limit-mm-per-prompt` flag above disables this path for the text-only workload. If the flag is rejected as `unrecognized arguments` or `cannot be converted to <function loads>`, the JSON was mangled by shell quoting — run the launch from the mounted script so the value reaches argparse intact.
 
 **Why this image and these flags**
 
@@ -401,6 +426,9 @@ curl http://localhost:8000/v1/models
 | `--enable-auto-tool-choice` | Required for function-calling (tool use) |
 | `--tool-call-parser qwen3_xml` | Qwen3 emits `<tool_call>` XML; this converts it to OpenAI tool_calls format |
 | `--max-model-len 262144` | YaRN-extended context matching the Factory-23 256K setup |
+| `--limit-mm-per-prompt '{"image": 0, "video": 0}'` | Sets the multimodal input limit to 0 for the text-only workload. Skips the startup profiling path that inserts an `<|image_pad|>` placeholder and fails processor validation under transformers 5.x |
+| `--network host` (not `-p 8000:8000`) | The opencode agent calls the model from *inside* each task container via `host.docker.internal:8000`. With published-port `-p 8000:8000`, that inter-container path is not reliably reachable on Linux; `--network host` binds vLLM directly on the host network so the bridge gateway reaches it. The mini-swe agent calls via litellm from the host process, where either mode works — but opencode needs host networking |
+| `--host 0.0.0.0` | Binds the API server on all interfaces so containers reaching the host gateway IP connect |
 
 ### 8c. Set up automatic disk cleanup
 
@@ -456,7 +484,42 @@ ENV_FILE=.env.qwen38aws python3.12 scripts/bench_compare.py \
   --solo-name qwen3-27b-solo
 ```
 
-### 9b. Team runs
+### 9b. opencode solo run (all 652 pairs)
+
+Runs the opencode agent (instead of mini-swe) against the same 652 pairs. The opencode adapter reads `OPENAI_BASE_URL` and `OPENAI_API_KEY` directly — set them before invoking.
+
+```bash
+cd ~/CooperBench
+OPENAI_BASE_URL=http://localhost:8000/v1 \
+OPENAI_API_KEY=EMPTY \
+uv run cooperbench run \
+  --name qwen3-27b-opencode-solo \
+  --model openai/Qwen3.8-27B \
+  --agent opencode \
+  --setting solo \
+  --subset all \
+  --concurrency 8 \
+  --backend docker \
+  --dataset-dir ~/CooperBench/dataset \
+  --log-dir ~/cooperagents/logs
+```
+
+Check progress:
+
+```bash
+COUNT=$(find ~/cooperagents/logs/qwen3-27b-opencode-solo -name "result.json" | wc -l)
+echo "$COUNT / 652 ($(( COUNT * 100 / 652 ))%)"
+```
+
+Copy results back to your local machine (run from your local machine):
+
+```bash
+rsync -avz -e "ssh -i ~/.ssh/<YOUR_KEY_PAIR>.pem" \
+  ubuntu@<PUBLIC_IP>:~/cooperagents/logs/qwen3-27b-opencode-solo \
+  ~/Desktop/cooperator/cooperagents/logs/
+```
+
+### 9c. Team runs
 
 The team flags for `bench_compare.py` (CooperBench) map to the Factory-23 ProgramBench flags as follows:
 
