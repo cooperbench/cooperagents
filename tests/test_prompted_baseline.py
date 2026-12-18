@@ -159,6 +159,74 @@ def test_untracked_gitlink_path_matches_patch(source):
     assert "diff --git a/embedded b/embedded\nnew file mode 160000\n" in source.git_diff()
 
 
+@pytest.mark.parametrize("quote_path", ["true", "false"])
+def test_git_note_observation_binds_displayed_paths_to_the_snapshot(tmp_path, source, monkeypatch, quote_path):
+    peer = LocalEnv.clone(source.repo_path, workdir=str(tmp_path))
+    bare = shlex.quote(str(tmp_path / "shared.git"))
+    assert source.execute(f"git init -q --bare {bare} && git remote add shared {bare}").exit_code == 0
+    assert source.execute(f"git config core.quotePath {quote_path}").exit_code == 0
+    shown = ["000 dir/prefix foo.py", "001,comma.py", '002 café\nquote".py', *(f"{n:03}.py" for n in range(3, 8))]
+    try:
+        for path in [*shown, ".cb_private.py", "008-later.py"]:
+            peer.write_file(path, "snapshot content\n")
+        assert (
+            peer.execute(
+                "git add -A && git -c user.name=Test -c user.email=test@example.test commit -qm snapshot && "
+                f"git push -q {bare} HEAD:refs/heads/agent1"
+            ).exit_code
+            == 0
+        )
+        expected_oid = peer.execute("git rev-parse HEAD").stdout.strip()
+        own_oid = source.execute("git rev-parse HEAD").stdout.strip()
+        envs = {"agent1": peer, "agent2": source}
+        legacy = harness._TeammatePoller("agent2", envs)
+        legacy.watch_gitshare()
+        old_note = legacy.poll()
+        assert "foo.py" not in shown and "foo.py" in old_note and "001,comma.py" in old_note
+
+        original_execute = source.execute
+
+        def execute(command, **kwargs):
+            result = original_execute(command, **kwargs)
+            if "| head -8" in command:
+                # Move the ref after the note query and before the NUL query.
+                assert original_execute(f"git update-ref refs/remotes/shared/agent1 {own_oid}").exit_code == 0
+            return result
+
+        monkeypatch.setattr(source, "execute", execute)
+        evidence = []
+        traced = harness._TeammatePoller("agent2", envs)
+        traced.watch_gitshare(trace=lambda event, **data: evidence.append((event, data)))
+        assert traced.poll() == old_note
+        assert source.execute("git rev-parse shared/agent1").stdout.strip() == own_oid
+        assert evidence == [("peer_git_observed", {"peer": "agent1", "snapshot_oid": expected_oid, "paths": shown, "note": old_note})]
+    finally:
+        peer.cleanup()
+
+
+@pytest.mark.parametrize("failure", ["ambiguous-ref", "failed-path-query", "truncated-path-list", "unmatched-path"])
+def test_legacy_git_note_survives_unavailable_evidence(failure):
+    head, snapshot = "a" * 40, "b" * 40
+
+    def execute(command, **kwargs):
+        if command.startswith("git fetch"):
+            return ExecResult("", 0)
+        if command.startswith("git rev-parse"):
+            warning = "warning: ambiguous ref\n" if failure == "ambiguous-ref" else ""
+            return ExecResult(f"{warning}{head}\n{snapshot}\n", 0)
+        if "| head -8" in command:
+            expected_range = "HEAD...shared/agent1" if failure == "ambiguous-ref" else f"{head}...{snapshot}"
+            assert expected_range in command
+            return ExecResult("prefix foo.py\n", 0)
+        assert failure != "ambiguous-ref" and "--name-only -z" in command
+        output = b"prefix foo.py" if failure == "truncated-path-list" else b"foo.py\0"
+        return ExecResult(base64.b64encode(output).decode(), int(failure == "failed-path-query"))
+
+    poller = harness._TeammatePoller("agent2", {"agent1": SimpleNamespace(), "agent2": SimpleNamespace(execute=execute)})
+    poller.watch_gitshare(trace=lambda *args, **kwargs: pytest.fail("unverified paths are not evidence"))
+    assert "(changed files: foo.py, prefix)" in poller.poll()
+
+
 @pytest.mark.parametrize("mode", ["official", "git-share", "prompted", "recovered", "unavailable"])
 def test_worker_requests_and_original_git_share(monkeypatch, tmp_path, source, mode):
     prompted = mode in {"prompted", "recovered", "unavailable"}
@@ -384,6 +452,22 @@ def test_worker_requests_and_original_git_share(monkeypatch, tmp_path, source, m
 
     assert any(message["content"] == "[Message from agent1]: I will edit tracked.txt." for message in requests["agent2"][1]["messages"])
     git_notes = [message["content"] for message in requests["agent2"][1]["messages"] if message["content"].startswith("[git] ")]
+    observations = [event for event in events if event["event"] == "peer_git_observed"]
+    if prompted:
+        [observed] = observations
+        [note] = git_notes
+        delivery = next(
+            event
+            for event in events
+            if event["event"] == "messages"
+            and event["actor"] == "agent2"
+            and any(message["content"] == note for message in event["data"]["messages"])
+        )
+        snapshot_oid = subprocess.check_output(["git", f"--git-dir={bare}", "rev-parse", "agent1"], text=True).strip()
+        assert observed["seq"] < delivery["seq"] and observed["actor"] == "agent2"
+        assert observed["data"] == {"peer": "agent1", "snapshot_oid": snapshot_oid, "paths": ["staged.txt", "tracked.txt"], "note": note}
+    else:
+        assert not observations
     patch = (output / "agent1.raw.patch").read_text()
     assert "tracked.txt" in patch and "staged.txt" in patch
     assert ("a/untracked.txt" in patch) == (mode != "recovered")

@@ -31,9 +31,12 @@ import copy
 import hashlib
 import json
 import os
+import re
+import shlex
 import tempfile
 import threading
 import time
+from codecs import escape_decode
 from collections import Counter
 from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
@@ -1607,6 +1610,49 @@ class _Coordinator:
 _GITSHARE = "/cbshared/repo.git"
 
 
+def _gitshare_note_revisions(env: Environment, peer: str) -> tuple[str, str] | None:
+    """Resolve both ends once, using the same revision names as the legacy note."""
+    try:
+        command = shlex.join(["git", "rev-parse", "HEAD^{commit}", f"shared/{peer}^{{commit}}"])
+        result = env.execute(command, timeout=5)
+    except Exception:  # noqa: BLE001 - optional evidence must not suppress the legacy note
+        return None
+    revisions = result.stdout.splitlines()
+    if result.exit_code or len(revisions) != 2 or not all(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) for oid in revisions):
+        return None
+    return revisions[0], revisions[1]
+
+
+def _gitshare_note_paths(env: Environment, revisions: str, rendered: str) -> list[str] | None:
+    """Match the displayed subset of the diff to exact paths from those same objects."""
+    if not rendered.endswith("\n"):
+        return None
+    lines = rendered[:-1].split("\n")
+    if len(lines) > 8 or not all(lines):
+        return None
+    command = f"bash -o pipefail -c 'git diff --name-only -z {revisions} 2>/dev/null | base64'"
+    try:
+        result = env.execute(command, timeout=5)
+        if result.exit_code:
+            return None
+        raw = base64.b64decode("".join(result.stdout.splitlines()), validate=True).decode("utf-8")
+        # Git C-quotes control characters and may quote non-ASCII bytes in the
+        # legacy listing. Match each full displayed line, never the rendered prose.
+        paths = [
+            escape_decode(line[1:-1].encode("utf-8"))[0].decode("utf-8") if line.startswith('"') and line.endswith('"') else line
+            for line in lines
+        ]
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not raw.endswith("\0"):
+        return None
+    observed = raw[:-1].split("\0")
+    exact = set(observed)
+    if len(exact) != len(observed) or any(not path or Path(path).is_absolute() or ".." in Path(path).parts for path in exact):
+        return None
+    return paths if len(set(paths)) == len(paths) and exact.issuperset(paths) else None
+
+
 class _TeammatePoller:
     """Deliver coordinator notices, Git branch updates, and task-board changes."""
 
@@ -1618,6 +1664,7 @@ class _TeammatePoller:
         self._coordinator = None
         self._gitshare = False
         self._gitshare_last: dict[str, str] = {}
+        self._gitshare_trace: Callable[..., object] | None = None
 
     def watch_board(self, bus) -> None:
         self._board_bus = bus
@@ -1625,8 +1672,9 @@ class _TeammatePoller:
     def watch_coordinator(self, coord) -> None:
         self._coordinator = coord
 
-    def watch_gitshare(self) -> None:
+    def watch_gitshare(self, *, trace: Callable[..., object] | None = None) -> None:
         self._gitshare = True
+        self._gitshare_trace = trace
 
     def poll(self) -> str:
         notes: list[str] = []
@@ -1637,18 +1685,26 @@ class _TeammatePoller:
                     continue
                 try:
                     own_env.execute(f"git fetch -q shared {aid} 2>/dev/null || true", timeout=45)
+                    trace = self._gitshare_trace
+                    pinned = _gitshare_note_revisions(own_env, aid) if trace is not None else None
+                    revisions = "...".join(pinned) if pinned is not None else f"HEAD...shared/{aid}"
                     files = own_env.execute(
-                        f"git diff --name-only HEAD...shared/{aid} 2>/dev/null | grep -v '^.cb_' | head -8"
-                    ).stdout.split()
-                    cur = ", ".join(sorted(files))
+                        f"git diff --name-only {revisions} 2>/dev/null | grep -v '^.cb_' | head -8"
+                    )
+                    cur = ", ".join(sorted(files.stdout.split()))
                     if cur and cur != self._gitshare_last.get(aid):
                         self._gitshare_last[aid] = cur
-                        notes.append(
+                        note = (
                             f"[git] {aid}'s in-progress branch is fetched locally as shared/{aid} "
                             f"(changed files: {cur}). Inspect: `git diff HEAD...shared/{aid} -- <file>`. "
                             f"Take their version of a file: `git checkout shared/{aid} -- <file>`. Reuse "
                             "their public names instead of inventing parallel ones."
                         )
+                        notes.append(note)
+                        if trace is not None and pinned is not None and files.exit_code == 0:
+                            paths = _gitshare_note_paths(own_env, revisions, files.stdout)
+                            if paths is not None:
+                                trace("peer_git_observed", peer=aid, snapshot_oid=pinned[1], paths=paths, note=note)
                 except Exception:  # noqa: BLE001
                     pass
         if self._coordinator is not None:
@@ -2492,7 +2548,7 @@ class UnifiedHarness:
                             else None
                         )
                         if poller is not None and spec.git_share:
-                            poller.watch_gitshare()
+                            poller.watch_gitshare(trace=partial(self.trajectory.emit, a.agent_id) if prompted and self.trajectory else None)
                         if poller is not None and spec.task_board:
                             poller.watch_board(bus)
                         if poller is not None and coordinator is not None:
