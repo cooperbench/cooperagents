@@ -1,5 +1,6 @@
 """Offline checks of the versioned Coop-official prompt and Git sharing."""
 
+import base64
 import gzip
 import hashlib
 import importlib.util
@@ -116,6 +117,12 @@ def test_approved_template():
     assert load_bench()._argument_parser().parse_args([]).prompted_baseline == "none"
 
 
+@pytest.mark.parametrize("output", [b"partial", b"non-utf8-\xff\0", b"/absolute\0", b"../outside\0"])
+def test_untracked_path_probe_rejects_unreliable_inventory(output):
+    env = SimpleNamespace(execute=lambda *args, **kwargs: ExecResult(base64.b64encode(output).decode(), 0))
+    assert harness._untracked_worker_paths(env) is None
+
+
 @pytest.mark.parametrize(
     ("teammate", "base"),
     [
@@ -145,9 +152,16 @@ def source(tmp_path):
         env.cleanup()
 
 
-@pytest.mark.parametrize("mode", ["official", "git-share", "prompted", "recovered"])
+def test_untracked_gitlink_path_matches_patch(source):
+    command = "git init -q embedded && git -C embedded -c user.name=Test -c user.email=test@example.test commit --allow-empty -qm base"
+    assert source.execute(command).exit_code == 0
+    assert harness._untracked_worker_paths(source) == ["embedded"]
+    assert "diff --git a/embedded b/embedded\nnew file mode 160000\n" in source.git_diff()
+
+
+@pytest.mark.parametrize("mode", ["official", "git-share", "prompted", "recovered", "unavailable"])
 def test_worker_requests_and_original_git_share(monkeypatch, tmp_path, source, mode):
-    prompted = mode in {"prompted", "recovered"}
+    prompted = mode in {"prompted", "recovered", "unavailable"}
     sharing = mode != "official"
     original = source.execute("git rev-parse HEAD").stdout.strip()
     bare = tmp_path / "shared.git"
@@ -171,6 +185,7 @@ def test_worker_requests_and_original_git_share(monkeypatch, tmp_path, source, m
     for name in ("_Coordinator", "_tree_health", "_tree_health_behavioral", "_build_contract"):
         monkeypatch.setattr(harness, name, unexpected)
     calls = []
+    collection_order = {}
 
     class BaseViaHead:
         def __init__(self, env):
@@ -188,12 +203,32 @@ def test_worker_requests_and_original_git_share(monkeypatch, tmp_path, source, m
     def environment(image, *, volumes, coordinator_dir):
         env = LocalEnv.clone(source.repo_path, workdir=str(tmp_path))
         calls.append((volumes, coordinator_dir))
+        worker = len(calls)
         assert env.execute("git config user.name Test && git config user.email test@example.test").exit_code == 0
-        if len(calls) == 1:
+        if worker == 1:
             # HEAD can move while the environment still scores from its captured base.
             assert env.execute("git commit --allow-empty -qm 'new head'").exit_code == 0
             assert env.execute("git rev-parse HEAD").stdout.strip() != original
-        if len(calls) == 2 and prompted:
+            assert env.execute("echo ignored.txt >> .git/info/exclude").exit_code == 0
+
+        collection_order[worker] = []
+        original_execute = env.execute
+        original_diff = env.git_diff
+
+        def execute(command, **kwargs):
+            if "git ls-files --full-name --others" in command:
+                collection_order[worker].append("untracked")
+                if worker == 1 and mode == "unavailable":
+                    return ExecResult("unavailable", 1)
+            return original_execute(command, **kwargs)
+
+        def git_diff():
+            collection_order[worker].append("diff")
+            return original_diff()
+
+        monkeypatch.setattr(env, "execute", execute)
+        monkeypatch.setattr(env, "git_diff", git_diff)
+        if worker == 2 and prompted:
             return BaseViaHead(env)
         return env
 
@@ -219,6 +254,7 @@ def test_worker_requests_and_original_git_share(monkeypatch, tmp_path, source, m
     snapshot_ready = threading.Event()
     requests = {"agent1": [], "agent2": []}
     finish = "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
+    odd_path = "nested/line\r\nbreak.txt"
 
     def complete(**kwargs):
         actor = "agent1" if "FEATURE_1" in kwargs["messages"][1]["content"] else "agent2"
@@ -235,10 +271,22 @@ def test_worker_requests_and_original_git_share(monkeypatch, tmp_path, source, m
                 syncs[0].publish_cycle()
             snapshot_ready.set()
             if mode == "recovered":
-                args = {"command": f"git restore --source=HEAD --staged --worktree tracked.txt staged.txt && rm untracked.txt && {finish}"}
+                args = {
+                    "command": (
+                        "git restore --source=HEAD --staged --worktree tracked.txt staged.txt && rm untracked.txt && "
+                        f"mkdir -p tests && echo scratch > tests/test_untracked.py && {finish}"
+                    )
+                }
+            else:
+                args = {
+                    "command": (
+                        "echo staged after snapshot > staged-new.txt && git add staged-new.txt && echo ignored > ignored.txt && "
+                        f"mkdir -p nested && echo odd > {shlex.quote(odd_path)} && cd nested && {finish}"
+                    )
+                }
         elif actor == "agent2" and step == 1:
             assert snapshot_ready.wait(10)
-            args = {"command": "true"}
+            args = {"command": "echo staged > second.txt && git add second.txt" if mode == "prompted" else "true"}
         return litellm.ModelResponse(
             choices=[
                 {
@@ -296,10 +344,17 @@ def test_worker_requests_and_original_git_share(monkeypatch, tmp_path, source, m
         else HISTORICAL_PAIR_START
     )
     collected = {event["actor"]: event["data"] for event in events if event["event"] == "worker_patch_collected"}
+    assert collection_order[1] == collection_order[2] == (["untracked", "diff"] if prompted else ["diff"])
+    assert collection_order[3] == ["diff", "diff"]
     assert collected == (
         {
-            "agent1": {"source": "shared_branch" if mode == "recovered" else "working_tree"},
-            "agent2": {"source": "empty_working_tree"},
+            "agent1": {
+                "source": "shared_branch" if mode == "recovered" else "working_tree",
+                "untracked_paths": [odd_path, "untracked.txt"] if mode == "prompted" else None,
+            },
+            "agent2": {"source": "working_tree", "untracked_paths": []}
+            if mode == "prompted"
+            else {"source": "empty_working_tree", "untracked_paths": None},
         }
         if prompted
         else {}
@@ -332,6 +387,8 @@ def test_worker_requests_and_original_git_share(monkeypatch, tmp_path, source, m
     patch = (output / "agent1.raw.patch").read_text()
     assert "tracked.txt" in patch and "staged.txt" in patch
     assert ("a/untracked.txt" in patch) == (mode != "recovered")
+    assert ("a/staged-new.txt" in patch) == (mode != "recovered")
+    assert "ignored.txt" not in patch and "tests/test_untracked.py" not in patch
     if sharing:
         assert len(git_notes) == 1 and "changed files: staged.txt, tracked.txt" in git_notes[0]
         assert "git checkout shared/agent1 -- <file>" in git_notes[0]

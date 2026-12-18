@@ -26,6 +26,7 @@ it (the conventional lead-merges-the-team pattern).
 
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import json
@@ -86,6 +87,28 @@ if TYPE_CHECKING:
     from cooperagents.completion import CompletionBinding
 
 Planner = Callable[[list[tuple[int, str]], "str | None"], "tuple[list[SubTask], str]"]
+
+
+def _untracked_worker_paths(env: Environment) -> list[str] | None:
+    """List non-ignored, untracked paths before collection stages the index."""
+    try:
+        # The environment returns text. Encode the NUL-delimited bytes first
+        # so filenames survive newline conversion and decoding by the transport.
+        command = "bash -o pipefail -c 'git ls-files --full-name --others --exclude-standard -z 2>/dev/null | base64'"
+        result = env.execute(command, timeout=5)
+        if result.exit_code:
+            return None
+        output = base64.b64decode("".join(result.stdout.splitlines()), validate=True).decode("utf-8")
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if output and not output.endswith("\0"):
+        return None
+    paths = output.split("\0")[:-1]
+    if any(not path or Path(path).is_absolute() or ".." in Path(path).parts for path in paths):
+        return None
+    # Git lists an untracked nested repository with a trailing slash. Staging
+    # records its gitlink under the path without that slash.
+    return sorted(path.removesuffix("/") for path in paths)
 
 
 def _seed_patch(env: Environment, patch: str) -> None:
@@ -2346,9 +2369,16 @@ class UnifiedHarness:
 
                 def collect_diff(env, aid: str, result: AgentResult) -> str:
                     if self.checkpoint_dir is None or self.only_first_repair_checkpoint:
+                        trace = self.trajectory if prompted else None
+                        untracked_paths = _untracked_worker_paths(env) if trace is not None else None
                         raw, source = collect_raw_diff(env, aid)
-                        if prompted and self.trajectory is not None:
-                            self.trajectory.emit(aid, "worker_patch_collected", source=source if raw.strip() else "empty_working_tree")
+                        if trace is not None:
+                            trace.emit(
+                                aid,
+                                "worker_patch_collected",
+                                source=source if raw.strip() else "empty_working_tree",
+                                untracked_paths=untracked_paths if source == "working_tree" else None,
+                            )
                         if self.capture_merged_state or self.persist_worker_patches or (coordinator is not None and coordinator._planning):
                             raw_worker_patches[aid] = raw
                         if coordinator is not None and coordinator._planning:
