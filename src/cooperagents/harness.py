@@ -79,6 +79,7 @@ from cooperagents.llm import LLMClient
 from cooperagents.metrics import coordination_metrics, spawn_metrics
 from cooperagents.patching import strip_test_sections
 from cooperagents.planner import ancestors, plan_decomposition, topo_levels
+from cooperagents.prompted_baselines import COOP_GITSHARE_SELFCOORD_V1, render_selfcoord_v1
 from cooperagents.types import AgentResult, Assignment, RunResult, SubTask, TeamSpec
 
 if TYPE_CHECKING:
@@ -2247,6 +2248,23 @@ class UnifiedHarness:
                     env = env_factory(assignment.agent_id)
                     register_cleanup(env.cleanup)
                     coop_envs[assignment.agent_id] = env
+                prompted = spec.prompted_baseline == COOP_GITSHARE_SELFCOORD_V1
+                worker_addenda: dict[str, str] = {}
+                if prompted:
+                    # Read both scoring bases before Git sync or either worker can run.
+                    from cooperagents.checkpoint import complete_output
+
+                    first_worker, second_worker = assignments
+                    bases = set()
+                    for worker, peer in ((first_worker, second_worker), (second_worker, first_worker)):
+                        env = coop_envs[worker.agent_id]
+                        base = getattr(env, "_base_commit", None)
+                        if base is None:
+                            base = complete_output(env.execute("git rev-parse HEAD"), "Read original worker commit").strip()
+                        worker_addenda[worker.agent_id] = render_selfcoord_v1(teammate=peer.agent_id, base=base)
+                        bases.add(base)
+                    if len(bases) != 1:
+                        raise ValueError("The prompted baseline requires both workers to start from the same commit")
                 gitsync = None
                 if spec.git_share:
                     first = True
@@ -2328,7 +2346,9 @@ class UnifiedHarness:
 
                 def collect_diff(env, aid: str, result: AgentResult) -> str:
                     if self.checkpoint_dir is None or self.only_first_repair_checkpoint:
-                        raw = collect_raw_diff(env, aid)[0]
+                        raw, source = collect_raw_diff(env, aid)
+                        if prompted and self.trajectory is not None:
+                            self.trajectory.emit(aid, "worker_patch_collected", source=source if raw.strip() else "empty_working_tree")
                         if self.capture_merged_state or self.persist_worker_patches or (coordinator is not None and coordinator._planning):
                             raw_worker_patches[aid] = raw
                         if coordinator is not None and coordinator._planning:
@@ -2386,6 +2406,8 @@ class UnifiedHarness:
                             "send_message tool (incoming messages appear as [Message from ...]): agree on "
                             "shared names/signatures early and avoid editing the same regions."
                         )
+                        if prompted:
+                            task += worker_addenda[a.agent_id]
                         if spec.preserve_invariants and a.feature_id is not None:
                             # Q8: the published check is used ONLY for best-of-N candidate
                             # selection (cross-attempt agreement probes); it is stripped
@@ -3245,6 +3267,8 @@ class UnifiedHarness:
 
             self.checkpoint_dir.mkdir(parents=True, mode=0o700, exist_ok=False)
             config = asdict(spec)
+            if spec.prompted_baseline == "none":
+                config.pop("prompted_baseline")
             config["completion_gate"] = describe_gate(spec.completion_gate)
             (self.checkpoint_dir / "run.json").write_text(json.dumps(dict(
                 spec=config, assignments=[asdict(a) for a in assignments], step_limit=self.step_limit,

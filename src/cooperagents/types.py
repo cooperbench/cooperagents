@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from cooperagents.prompted_baselines import PromptedBaseline
+
 
 @dataclass
 class AgentResult:
@@ -331,6 +333,8 @@ class TeamSpec:
     agents work fully INDEPENDENTLY (own container, base only) and an integrator
     (or a mechanical merge) combines their patches — the classic isolated-coop
     design. Both satisfy the own-container hard constraint."""
+
+    prompted_baseline: PromptedBaseline = "none"
 
     def seed_count(self) -> int:
         return len(self.assignments) if self.assignments else self.team_size

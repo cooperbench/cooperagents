@@ -30,7 +30,13 @@ from cooperagents.eval.cooperbench import run_eval, write_run_outputs
 from cooperagents.eval.dataset import WorkItem, image_name, load_subset, read_feature
 from cooperagents.harness import UnifiedHarness
 from cooperagents.initial_plan import InitialPlan, initial_plan_path
+from cooperagents.prompted_baselines import COOP_GITSHARE_SELFCOORD_V1, SELF_COORD_V1_SHA256, PromptedBaseline
 from cooperagents.types import Assignment, TeamSpec
+
+_PROMPTED_BASELINE_OPTIONS = frozenset({
+    "pairs", "log_dir", "step_limit", "agent_time_limit", "concurrency", "record_trajectory", "persist_worker_patches",
+    "team_name", "team_only", "max_agents", "no_seed", "coop_tools", "git_share", "prompted_baseline",
+})
 
 
 def _load_env(path: str | None = None) -> None:
@@ -237,6 +243,7 @@ def run_team(
     persist_worker_patches: bool = False,
     only_first_repair_checkpoint: bool = False,
     collect_source_conflicts: bool = False,
+    prompted_baseline: PromptedBaseline = "none",
 ) -> dict:
     feats = sorted(item.features)
     if reverse_order:
@@ -299,6 +306,7 @@ def run_team(
         task_board=task_board,
         wait_protocol=wait_protocol,
         git_share=git_share,
+        prompted_baseline=prompted_baseline,
         team_roles=team_roles,
         coordinator=coordinator,
         coordinator_notebook=coordinator_notebook,
@@ -353,6 +361,9 @@ def run_team(
             raise ValueError("Trajectory collection requires a single coop-tools team or merged-state capture")
         trajectory = Trajectory(pair_dir / "trajectory.jsonl.gz")
         harness.trajectory = trajectory
+        provenance = {}
+        if prompted_baseline == COOP_GITSHARE_SELFCOORD_V1:
+            provenance = dict(prompted_baseline=prompted_baseline, prompted_baseline_sha256=SELF_COORD_V1_SHA256, git_share=True)
         trajectory.emit(
             "harness",
             "pair_start",
@@ -368,6 +379,7 @@ def run_team(
             planning_step_limit=planning_step_limit,
             planning_time_limit_s=planning_time_limit,
             worker_reminder_interval=worker_reminder_interval,
+            **provenance,
         )
     try:
         worker_ids = {a.agent_id for a in assignments}
@@ -398,16 +410,13 @@ def read_eval(logs_dir: Path, run_name: str, setting: str, item: WorkItem) -> tu
     return bool(e.get("both_passed")), nfeat
 
 
-def main() -> None:
-    _load_env()
-    global MODEL
-    MODEL = os.getenv("AZURE_OPENAI_DEPLOYMENT", "gpt-5.5-hao")
+def _argument_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=None, help="cap number of pairs (default: no limit)")
     ap.add_argument("--subset", default="flash",
                     help="CooperBench subset to load when --pairs is not given (default: flash; use 'all' for all 652 pairs)")
     ap.add_argument("--pairs", nargs="*", default=None, help="repo:task:f1,f2 ...")
-    ap.add_argument("--max-agents", type=int, default=3)
+    ap.add_argument("--max-agents", type=int)
     ap.add_argument("--step-limit", type=int, default=30)
     ap.add_argument("--agent-time-limit", type=int, default=0, help="per-worker wall-clock seconds; 0 disables")
     ap.add_argument("--concurrency", type=int, default=1, help="pairs to run in parallel")
@@ -425,6 +434,8 @@ def main() -> None:
     ap.add_argument("--decompose", action="store_true", help="G1-3: planner cuts an independence-max subtask DAG, run parallel")
     ap.add_argument("--preserve-invariants", action="store_true", help="C1: agents publish regression checks; later agents keep them green")
     ap.add_argument("--git-share", action="store_true", help="TK-git: live shared git remote between parallel agents (coop+git cell)")
+    ap.add_argument("--prompted-baseline", choices=("none", COOP_GITSHARE_SELFCOORD_V1), default="none",
+                    help="select the two-worker Coop-official baseline with Git sharing and the self-coordination prompt")
     ap.add_argument("--team-roles", action="store_true",
                     help="Complete-Team cell: lead/member roles + shared scratchpad volume;"
                          " lead merges member patches and its tree is the submission")
@@ -496,7 +507,26 @@ def main() -> None:
     ap.add_argument("--collect-source-conflicts", action="store_true",
                     help="training collection only: also capture source conflict blocks despite a healthy gate")
     ap.add_argument("--skip-eval", action="store_true", help="write generation artifacts without scoring")
+    return ap
+
+
+def main() -> None:
+    _load_env()
+    global MODEL
+    MODEL = os.getenv("AZURE_OPENAI_DEPLOYMENT", "gpt-5.5-hao")
+    ap = _argument_parser()
     args = ap.parse_args()
+    if args.prompted_baseline == COOP_GITSHARE_SELFCOORD_V1:
+        flags = {action.dest: action.option_strings[0] for action in ap._actions if action.option_strings}
+        for dest, value in vars(args).items():
+            if dest not in _PROMPTED_BASELINE_OPTIONS and value != ap.get_default(dest):
+                ap.error(f"{flags.get(dest, dest)} is incompatible with --prompted-baseline {args.prompted_baseline}")
+        if args.max_agents not in (None, 2):
+            ap.error("--prompted-baseline requires --max-agents 2")
+        args.max_agents = 2
+        args.team_only = args.no_seed = args.coop_tools = args.git_share = True
+    elif args.max_agents is None:
+        args.max_agents = 3
     if args.persist_worker_patches and (not args.team_only or args.solo_only or not args.no_seed or args.capture_merged_state):
         ap.error("--persist-worker-patches requires --team-only --no-seed and excludes --capture-merged-state")
     if args.capture_merged_state:
@@ -542,6 +572,10 @@ def main() -> None:
         items = load_subset(args.subset)
     if args.limit is not None:
         items = items[: args.limit]
+    if args.prompted_baseline == COOP_GITSHARE_SELFCOORD_V1 and any(
+        len(item.features) != 2 or len(set(item.features)) != 2 for item in items
+    ):
+        ap.error("--prompted-baseline requires exactly two distinct features per pair")
 
     if args.initial_plan_dir is not None:
         if args.coordination_mode != "group-chat" or not args.team_only:
@@ -637,6 +671,7 @@ def main() -> None:
                     stop_after_repair_checkpoint=args.stop_after_repair_checkpoint,
                     only_first_repair_checkpoint=args.only_first_repair_checkpoint,
                     collect_source_conflicts=args.collect_source_conflicts,
+                    prompted_baseline=args.prompted_baseline,
                 )
         except Exception as e:  # noqa: BLE001 - one bad pair (e.g. missing/arch-incompatible image) must not abort the run
             print(f"  SKIP {tag}: {type(e).__name__}: {str(e)[:160]}", flush=True)
