@@ -20,6 +20,8 @@ multi-host runs).  Tests run against the in-memory one.
 from __future__ import annotations
 
 import abc
+from collections.abc import Callable
+from contextlib import contextmanager
 from typing import Any
 
 from cooperagents.types import SpawnRequest
@@ -32,6 +34,22 @@ class TeamBus(abc.ABC):
 
     def __init__(self, run_id: str) -> None:
         self.run_id = run_id
+        self._broadcast_policy: Callable[[str, str], bool] | None = None
+
+    @contextmanager
+    def broadcast_policy(self, policy: Callable[[str, str], bool]):
+        """Apply an attempt-scoped policy to each local broadcast delivery."""
+        if self._broadcast_policy is not None:
+            raise RuntimeError("A broadcast policy is already active on this bus")
+        self._broadcast_policy = policy
+        try:
+            yield
+        finally:
+            self._broadcast_policy = None
+
+    def _allow_broadcast(self, sender: str, recipient: str) -> bool:
+        policy = self._broadcast_policy
+        return policy is None or policy(sender, recipient)
 
     # --- roster --------------------------------------------------------
 

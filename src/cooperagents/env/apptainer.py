@@ -100,11 +100,11 @@ class ApptainerEnv(Environment):
     def execute(self, command: str, *, timeout: int = 60) -> ExecResult:
         return self._execute(command, timeout=timeout)
 
-    def prepare_shared_tests(self, workers: tuple[str, ...], private_root: Path) -> None:
+    def prepare_shared_tests(self, workers: tuple[str, ...], *private_roots: Path) -> None:
         """Reserve mountpoints in the writable root before any worker runs."""
         with self._lock:
             exposed = (self.root / "fs", *self._checkpoint_mounts.values())
-            if any(private_root.resolve().is_relative_to(path.resolve()) for path in exposed):
+            if any(root.resolve().is_relative_to(path.resolve()) for root in private_roots for path in exposed):
                 raise ValueError("Shared-test storage overlaps an existing sandbox mount")
             target = self.root / "fs/shared-tests"
             target.mkdir()

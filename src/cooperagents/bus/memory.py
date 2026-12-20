@@ -123,7 +123,7 @@ class InMemoryBus(TeamBus):
     def broadcast(self, *, sender: str, content: str) -> None:
         with self._cond:
             for agent_id in list(self._agents):
-                if agent_id != sender:
+                if agent_id != sender and self._allow_broadcast(sender, agent_id):
                     self._deliver({"from": sender, "to": agent_id, "content": content, "ts": time.time()})
             self._cond.notify_all()
 

@@ -55,8 +55,8 @@ class ChannelRun:
         for value in (self.run_id, self.pair_id):
             if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._:/#,-]{1,256}", value):
                 raise ValueError("Expected an opaque channel run ID and pair ID")
-        if type(self.rollout_idx) is not int or self.rollout_idx < 0:
-            raise ValueError("Expected a nonnegative rollout index")
+        if type(self.rollout_idx) is not int or self.rollout_idx < 1:
+            raise ValueError("Expected a positive rollout index")
 
     @property
     def config(self) -> ChannelConfig:
@@ -88,7 +88,7 @@ class ChannelEvents:
             raise ValueError("Channel runs require two workers with distinct shell-safe IDs")
         self.peers = dict(zip(workers, reversed(workers), strict=True))
         self.run = run
-        self._attempt_id = attempt_id
+        self.attempt_id = attempt_id
         self._trajectory = trajectory
         self._start = time.monotonic()
         self._sequence = 0
@@ -99,7 +99,7 @@ class ChannelEvents:
     def _event(self, worker: str, channel: Channel, kind: ChannelEventKind, **fields) -> ChannelEvent:
         return ChannelEvent(
             arm=self.run.arm, run_id=self.run.run_id, pair_id=self.run.pair_id, rollout_idx=self.run.rollout_idx,
-            attempt_id=self._attempt_id, worker_id=worker, peer_id=self.peers[worker], sequence=self._sequence,
+            attempt_id=self.attempt_id, worker_id=worker, peer_id=self.peers[worker], sequence=self._sequence,
             timestamp_utc=datetime.now(UTC), elapsed_ms=int((time.monotonic() - self._start) * 1000),
             channel=channel, kind=kind, **fields,
         )
@@ -113,6 +113,15 @@ class ChannelEvents:
             except Exception as exc:
                 raise ChannelInfrastructureError("Cannot record channel evidence") from exc
             return event.event_id
+
+    def allow_broadcast(self, sender: str, recipient: str) -> bool:
+        if self.peers.get(sender) != recipient:
+            return True
+        if self.run.config.peer_messages:
+            self.emit(sender, Channel.PEER_MESSAGE, ChannelEventKind.SENT)
+            return True
+        self.emit(recipient, Channel.PEER_MESSAGE, ChannelEventKind.SUPPRESSED)
+        return False
 
     def observe_shell(self, worker: str, command: str, status: int, step: int, trace_seq: int, files: dict) -> None:
         """Infer only simple commands with explicit operands and a trace reference."""

@@ -144,7 +144,7 @@ class RedisBus(TeamBus):
 
     def broadcast(self, *, sender: str, content: str) -> None:
         for agent in self.list_agents():
-            if agent["id"] != sender:
+            if agent["id"] != sender and self._allow_broadcast(sender, agent["id"]):
                 self.send(sender=sender, to=agent["id"], content=content)
 
     def receive(self, agent_id: str) -> list[dict[str, Any]]:

@@ -1,5 +1,6 @@
 """Real, offline isolation check using a locally prepared Coop-style SIF."""
 
+import json
 import os
 import shlex
 import shutil
@@ -11,9 +12,10 @@ from pathlib import Path
 import pytest
 
 from cooperagents.channel_runtime import ChannelEvents, ChannelRun
+from cooperagents.channels import ChannelEvent
 from cooperagents.env.apptainer import ApptainerEnv
-from cooperagents.shared_tests import SharedTests
-from cooperagents.trajectory import Trajectory
+from cooperagents.shared_tests import SharedTests, read_shared_test_evidence
+from cooperagents.trajectory import Trajectory, open_events
 
 
 def test_two_apptainer_workers_share_only_published_revisions(tmp_path):
@@ -65,6 +67,7 @@ def test_two_apptainer_workers_share_only_published_revisions(tmp_path):
 
         await_revision(1)
         assert len(tests.poll("agent2", 1)[1]) == 1
+        bash("agent2", f"test ! -e {shlex.quote(str(tests.evidence_root.parent))}")
         bash("agent2", "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s /shared-tests/agent1 -p test_fixture.py")
         for attempt in (
             f"echo forbidden >> {peer_file}", f"chmod u+w {peer_file}", f"rm {peer_file}",
@@ -101,3 +104,11 @@ def test_two_apptainer_workers_share_only_published_revisions(tmp_path):
             raise KeyboardInterrupt
         assert not second.root.exists()
     assert not tests.root.exists()
+    with open_events(journal.path) as stream:
+        records = [
+            ChannelEvent.from_dict(row["data"]) for row in map(json.loads, stream)
+            if row["event"] == "channel_event" and row["data"]["kind"] in {"published", "updated"}
+        ]
+    assert [read_shared_test_evidence(journal.path, record) for record in records] == [
+        code.encode(), (code + "# revision two").encode(),
+    ]

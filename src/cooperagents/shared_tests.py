@@ -24,6 +24,7 @@ from cooperagents.channels import (
     SHARED_TEST_MAX_PATH_BYTES,
     SHARED_TEST_MAX_SNAPSHOT_BYTES,
     Channel,
+    ChannelEvent,
     SharedTestFile,
 )
 from cooperagents.channels import (
@@ -34,6 +35,43 @@ from cooperagents.channels import (
 )
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_EVIDENCE_DIRECTORY = "shared-test-evidence-v1"
+
+
+def _evidence_key(attempt_id: str) -> str:
+    return sha256(attempt_id.encode("ascii")).hexdigest()
+
+
+def _check_private(descriptor: int, mode: int) -> os.stat_result:
+    info = os.fstat(descriptor)
+    if stat.S_IMODE(info.st_mode) != mode or info.st_uid != os.geteuid():
+        raise ValueError("Shared-test evidence has unsafe ownership or permissions")
+    return info
+
+
+def read_shared_test_evidence(journal_path: Path, event: ChannelEvent) -> bytes:
+    """Read verified private bytes referenced by a trusted journal's channel event."""
+    if event.channel is not Channel.SHARED_TESTS or event.file is None:
+        raise ValueError("Expected a shared-test event with published file metadata")
+    root = os.open(journal_path.resolve().parent / _EVIDENCE_DIRECTORY, _DIRECTORY)
+    try:
+        _check_private(root, 0o700)
+        attempt = os.open(_evidence_key(event.attempt_id), _DIRECTORY, dir_fd=root)
+        try:
+            _check_private(attempt, 0o700)
+            descriptor = os.open(event.file.content_sha256, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=attempt)
+            with os.fdopen(descriptor, "rb") as source:
+                info = _check_private(source.fileno(), 0o600)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != event.file.size_bytes:
+                    raise ValueError("Invalid shared-test evidence file")
+                data = source.read(SHARED_TEST_MAX_FILE_BYTES + 1)
+        finally:
+            os.close(attempt)
+    finally:
+        os.close(root)
+    if len(data) != event.file.size_bytes or sha256(data).hexdigest() != event.file.content_sha256:
+        raise ValueError("Shared-test evidence does not match its journal digest")
+    return data
 
 
 class _Unstable(Exception):
@@ -157,6 +195,9 @@ class SharedTests:
 
     def __init__(self, events: ChannelEvents, scratch: Path) -> None:
         self._events = events
+        scratch = scratch.resolve()
+        self.evidence_root = scratch / _EVIDENCE_DIRECTORY / _evidence_key(events.attempt_id)
+        self._retained: set[str] = set()
         self._temp = tempfile.TemporaryDirectory(prefix="ca-tests-", dir=scratch)
         self.root = Path(self._temp.name)
         self._authors: dict[str, _Author] = {}
@@ -182,6 +223,17 @@ class SharedTests:
         except BaseException:
             self._temp.cleanup()
             raise
+
+    def __enter__(self) -> SharedTests:
+        return self
+
+    def __exit__(self, exc_type, error, traceback) -> None:
+        try:
+            self.close()
+        except Exception:
+            if error is None:
+                raise
+            error.add_note("Shared-test publisher cleanup also failed")
 
     @contextmanager
     def mounts(self, worker: str):
@@ -224,7 +276,7 @@ class SharedTests:
         for worker, env in envs.items():
             peer = self._events.peers[worker]
             try:
-                env.prepare_shared_tests(workers, self.root)
+                env.prepare_shared_tests(workers, self.root, self.evidence_root)
                 probe = (
                     # A process with CAP_SYS_ADMIN could remount a read-only
                     # bind, so the mount flags alone are insufficient.
@@ -264,14 +316,30 @@ class SharedTests:
     def finish(self, worker: str) -> None:
         with self._condition:
             author = self._authors[worker]
+            if author.finished:
+                return
             author.finished = True
             author.busy = False
+            author.epoch += 1
             self._requested[worker] = author.epoch
             for _, file, event, _ in self._pending[worker].values():
                 self._events.emit(worker, Channel.SHARED_TESTS, Kind.UNAVAILABLE, file=file, related_event_id=event,
                                   reason=Reason.TERMINATED_BEFORE_OBSERVATION)
             self._pending[worker].clear()
             self._condition.notify()
+
+    def finish_worker(self, worker: str, env) -> bool:
+        """Finish publication and report detach faults without replacing the worker outcome."""
+        try:
+            self.finish(worker)
+        except ChannelInfrastructureError as exc:
+            self._error = exc
+        try:
+            env.finish_shared_tests(self._events.peers)
+        except Exception:
+            self._report_transport_error(worker)
+            return False
+        return True
 
     def poll(self, worker: str, step: int) -> tuple[list[str], list[str]]:
         with self._condition:
@@ -295,14 +363,20 @@ class SharedTests:
             raise ChannelInfrastructureError("Shared-test publication failed") from self._error
 
     def close(self) -> None:
+        try:
+            for worker in self._authors:
+                self.finish(worker)
+        except ChannelInfrastructureError as exc:
+            self._error = exc
         with self._condition:
             self._closing = True
             self._condition.notify()
+        self._thread.join()
         try:
-            self._thread.join()
-            self.check()
-        finally:
             self._temp.cleanup()
+        except OSError:
+            self._report_transport_error(next(iter(self._authors)))
+        self.check()
 
     def _publish_loop(self) -> None:
         worker = next(iter(self._authors))
@@ -345,15 +419,33 @@ class SharedTests:
                             if not author.busy and author.epoch == epoch:
                                 self._requested.setdefault(worker, epoch)
                                 retries[worker] = (epoch, count + 1)
+                        elif author.finished and not author.busy and author.epoch == epoch:
+                            self._events.emit(
+                                self._events.peers[worker], Channel.SHARED_TESTS, Kind.UNAVAILABLE,
+                                reason=Reason.TERMINATED_BEFORE_OBSERVATION,
+                            )
                     continue
                 self._publish(worker, epoch, files, rejected)
         except Exception as exc:
             self._error = exc
             if not isinstance(exc, ChannelInfrastructureError):
-                try:
-                    self._events.emit(worker, Channel.SHARED_TESTS, Kind.TRANSPORT_ERROR)
-                except ChannelInfrastructureError as journal_error:
-                    self._error = journal_error
+                self._report_transport_error(worker)
+
+    def _report_transport_error(self, worker: str) -> None:
+        try:
+            self._events.emit(worker, Channel.SHARED_TESTS, Kind.TRANSPORT_ERROR)
+        except ChannelInfrastructureError as exc:
+            self._error = exc
+
+    def _create_evidence_root(self) -> None:
+        parent = self.evidence_root.parent
+        parent.mkdir(mode=0o700, exist_ok=True)
+        descriptor = os.open(parent, _DIRECTORY)
+        try:
+            _check_private(descriptor, 0o700)
+            os.mkdir(self.evidence_root.name, mode=0o700, dir_fd=descriptor)
+        finally:
+            os.close(descriptor)
 
     def _reject(self, worker: str, reasons: set[Reason]) -> None:
         author = self._authors[worker]
@@ -374,16 +466,33 @@ class SharedTests:
             files[path] = previous.files[path]
         removed = previous.files.keys() - files.keys()
         candidate = None
+        retained = {}
         if changed or removed:
             candidate = Path(tempfile.mkdtemp(prefix="revision-", dir=self.root))
             for path, data in content.items():
                 target = candidate / path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
+            for path in changed:
+                digest = files[path].content_sha256
+                if digest in self._retained or digest in retained:
+                    continue
+                descriptor, name = tempfile.mkstemp(prefix="evidence-", dir=self.root)
+                with os.fdopen(descriptor, "wb") as blob:
+                    blob.write(content[path])
+                    blob.flush()
+                    os.fsync(blob.fileno())
+                retained[digest] = name
         with self._condition:
             if author.epoch == epoch and not author.busy:
                 self._reject(worker, rejected)
                 if candidate is not None:
+                    if retained and not self._retained:
+                        self._create_evidence_root()
+                    for digest, name in retained.items():
+                        os.replace(name, self.evidence_root / digest)
+                        self._retained.add(digest)
+                    retained.clear()
                     author.snapshot = _Snapshot(candidate, files, revision)
                     self._retired.append(previous)
                     candidate = None
@@ -400,6 +509,8 @@ class SharedTests:
             shutil.rmtree(item.directory)
         if candidate is not None:
             shutil.rmtree(candidate)
+        for name in retained.values():
+            os.unlink(name)
 
     def _notify(self, worker: str, kind: Kind, file: SharedTestFile, revision: int) -> None:
         peer = self._events.peers[worker]

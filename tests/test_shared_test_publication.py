@@ -1,6 +1,7 @@
 """Test publication and lifecycle separately from the Apptainer mount boundary."""
 
 import os
+import stat
 import threading
 from collections import Counter
 from contextlib import ExitStack
@@ -13,7 +14,7 @@ from cooperagents.channel_runtime import ChannelEvents, ChannelInfrastructureErr
 from cooperagents.channels import ChannelEvent
 from cooperagents.env.apptainer import ApptainerEnv
 from cooperagents.env.local import LocalEnv
-from cooperagents.shared_tests import SharedTests
+from cooperagents.shared_tests import SharedTests, read_shared_test_evidence
 
 
 class Journal:
@@ -196,5 +197,109 @@ def test_apptainer_refuses_staging_under_existing_mount(tmp_path):
     for directory in (env.root / "fs", tmp_path / "git"):
         directory.mkdir(parents=True)
         with pytest.raises(ValueError, match="overlaps"):
-            env.prepare_shared_tests(("one", "two"), directory / "private")
+            env.prepare_shared_tests(("one", "two"), tmp_path / "safe", directory / "private")
     assert not (env.root / "fs/shared-tests").exists()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_published_bytes_survive_withdrawal_cancellation_and_teardown(tmp_path, cancel):
+    from hashlib import sha256
+
+    journal = Journal()
+    journal.path = tmp_path / "trajectory.jsonl"
+    run = ChannelRun(arm="a4", run_id="study", pair_id="fixture", rollout_idx=1)
+    events = ChannelEvents(run, "published-attempt", ["one", "two"], journal)
+    tests = SharedTests(events, tmp_path)
+    first = b"first (private)\x00\xff"
+    second = b"second (private)\x00\xfe"
+    third = b"final (private)\x00\xfd"
+    with ExitStack() as cancellation:
+        if cancel:
+            cancellation.enter_context(pytest.raises(KeyboardInterrupt))
+        with tests:
+            with tests.mounts("one") as (own, _, _):
+                tests.begin("one", 1)
+                (own / "untrusted name").write_bytes(first)
+                (own / "same bytes").write_bytes(first)
+                tests.complete("one")
+                journal.wait("published", 2)
+                tests.begin("one", 2)
+                (own / "untrusted name").write_bytes(second)
+                tests.complete("one")
+                journal.wait("updated")
+                tests.begin("one", 3)
+                (own / "untrusted name").unlink()
+                tests.complete("one")
+                journal.wait("withdrawn")
+                tests.begin("one", 4)
+                (own / "final").write_bytes(third)
+                if cancel:
+                    raise KeyboardInterrupt
+                tests.finish("one")
+    assert not tests.root.exists()
+    retained = tests.evidence_root
+    assert not retained.is_relative_to(tests.root)
+    assert stat.S_IMODE(retained.parent.stat().st_mode) == stat.S_IMODE(retained.stat().st_mode) == 0o700
+    expected = {sha256(body).hexdigest(): body for body in (first, second, third)}
+    assert {file.name for file in retained.iterdir()} == set(expected)
+    assert all(stat.S_IMODE(file.stat().st_mode) == 0o600 for file in retained.iterdir())
+    records = [event for event in journal.rows if event.kind in {"published", "updated", "withdrawn"}]
+    assert {read_shared_test_evidence(journal.path, event) for event in records} == {first, second, third}
+    assert read_shared_test_evidence(journal.path, next(e for e in records if e.kind == "withdrawn")) == second
+    assert all("private)" not in str(event.to_dict()) for event in journal.rows)
+
+    other_events = ChannelEvents(run, "other-attempt", ["one", "two"], Journal())
+    with SharedTests(other_events, tmp_path) as other:
+        assert other.evidence_root != tests.evidence_root
+        assert not other.evidence_root.exists()
+
+    chosen = next(event for event in records if event.kind == "published")
+    file = retained / chosen.file.content_sha256
+    file.write_bytes(b"x" * chosen.file.size_bytes)
+    with pytest.raises(ValueError, match="digest"):
+        read_shared_test_evidence(journal.path, chosen)
+
+
+def test_final_unstable_scan_records_unavailable_without_fabricated_version(publisher, monkeypatch):
+    from cooperagents import shared_tests
+
+    tests, journal, own = publisher
+    write(tests, own, "stable", "first", 1)
+    journal.wait("published")
+    tests.poll("two", 2)
+    original_scan = shared_tests._scan
+    attempts = 0
+
+    def unstable(root, deadline):
+        nonlocal attempts
+        if root == own:
+            attempts += 1
+            raise shared_tests._Unstable
+        return original_scan(root, deadline)
+
+    monkeypatch.setattr(shared_tests, "_scan", unstable)
+    tests.finish("one")
+    journal.wait("unavailable")
+    row = journal.rows[-1]
+    assert attempts == 3
+    assert row.worker_id == "two"
+    assert row.reason == "terminated_before_observation"
+    assert row.file is None
+    assert all(event.kind != "updated" for event in journal.rows)
+
+
+def test_evidence_cannot_redirect_publication_through_a_symlink(tmp_path):
+    journal = Journal()
+    events = ChannelEvents(ChannelRun(arm="a4", run_id="study", pair_id="fixture", rollout_idx=1),
+                          "attempt", ["one", "two"], journal)
+    tests = SharedTests(events, tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    tests.evidence_root.parent.symlink_to(outside)
+    with pytest.raises(ChannelInfrastructureError, match="publication failed"), tests:
+        with tests.mounts("one") as (own, _, _):
+            write(tests, own, "example.py", "first", 1)
+            journal.wait("transport_error")
+    assert [event.kind for event in journal.rows] == ["transport_error"]
+    assert list(outside.iterdir()) == []
+    assert not tests.root.exists()

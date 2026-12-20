@@ -2234,6 +2234,7 @@ class UnifiedHarness:
             monitor=None,
             deterministic_monitor=None,
             on_start=None,
+            assigned_worker: bool = False,
         ) -> AgentResult:
             """Run one agent (mini-swe or builtin worker) on the shared tree."""
             if spec.spec_fidelity:  # S8: team injects spec-fidelity policy into the agent prompt
@@ -2245,6 +2246,7 @@ class UnifiedHarness:
             if spec.worker == "mini_swe":
                 from cooperagents.workers.mini_swe_worker import BusComm, TaskBoard, run_mini_swe_agent
 
+                worker_events = channel_events if assigned_worker else None
                 return run_mini_swe_agent(
                     env,
                     task=task,
@@ -2259,9 +2261,9 @@ class UnifiedHarness:
                     temperature=spec.temperature,
                     comm=BusComm(
                         bus, agent_id, group=monitor if monitor is not None and monitor.coordination_mode != "direct" else None,
-                        channel_events=channel_events,
+                        channel_events=worker_events,
                     )
-                    if spec.coop_tools and peer_messages
+                    if spec.coop_tools and (worker_events is None or peer_messages)
                     else None,
                     poller=poller,
                     tool_protocol=spec.tool_protocol,
@@ -2276,7 +2278,7 @@ class UnifiedHarness:
                     completion=self.repair_completion if role == "integrator" else self.worker_completion,
                     completion_gate=spec.completion_gate,
                     trace=partial(self.trajectory.emit, agent_id) if self.trajectory else None,
-                    **({"channel_events": channel_events, "shared_tests": shared_tests} if channel_events is not None else {}),
+                    **({"channel_events": worker_events, "shared_tests": shared_tests} if worker_events is not None else {}),
                 )
             agent = Agent(
                 agent_id=agent_id,
@@ -2399,6 +2401,8 @@ class UnifiedHarness:
                     cleanup.callback(close)
 
                 coop_envs: dict[str, Environment] = {}
+                if channel_events is not None:
+                    cleanup.enter_context(bus.broadcast_policy(channel_events.allow_broadcast))
                 coordinator = (
                     _Coordinator(
                         coop_envs,
@@ -2433,8 +2437,7 @@ class UnifiedHarness:
                     from cooperagents.shared_tests import SharedTests
 
                     scratch = Path(self.trajectory.path).resolve().parent
-                    shared_tests = SharedTests(channel_events, scratch)
-                    register_cleanup(shared_tests.close)
+                    shared_tests = cleanup.enter_context(SharedTests(channel_events, scratch))
                     shared_tests.prepare(coop_envs)
                 if spec.deterministic_coordinator:
                     deterministic = _DeterministicCoordinator(
@@ -2670,13 +2673,19 @@ class UnifiedHarness:
                             r = run_on_shared(
                                 env, a.agent_id, a.role, task, a.feature_id, poller=poller, monitor=coordinator,
                                 time_limit_s=spec.agent_time_limit, deterministic_monitor=deterministic,
+                                assigned_worker=True,
                             )
                         finally:
                             if shared_tests is not None:
-                                try:
-                                    shared_tests.finish(a.agent_id)
-                                finally:
-                                    env.finish_shared_tests(channel_events.peers)
+                                detached = shared_tests.finish_worker(a.agent_id, env)
+
+                        if (
+                            shared_tests is not None and not detached
+                            and self.checkpoint_dir is not None and not self.only_first_repair_checkpoint
+                        ):
+                            from cooperagents.channel_runtime import ChannelInfrastructureError
+
+                            raise ChannelInfrastructureError("Cannot capture a worker whose shared-test mountpoints failed to detach")
 
                         return a.agent_id, r, "" if self.planning_only else collect_diff(env, a.agent_id, r)
                     return None  # unreachable

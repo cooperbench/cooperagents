@@ -8,15 +8,17 @@ import pytest
 from cooperagents.bus.memory import InMemoryBus
 from cooperagents.channel_runtime import ChannelEvents, ChannelInfrastructureError, ChannelRun, shared_tests_prompt
 from cooperagents.channels import Channel, ChannelEvent, ChannelEventKind, SharedTestFile
+from cooperagents.env.base import ExecResult
 from cooperagents.env.local import LocalEnv
 from cooperagents.harness import UnifiedHarness
-from cooperagents.shared_tests import SharedTests
+from cooperagents.shared_tests import SharedTests, read_shared_test_evidence
 from cooperagents.trajectory import Trajectory, open_events
 from cooperagents.types import Assignment, TeamSpec
 from cooperagents.vendor.mini_swe.models.litellm_model import LitellmModel
 from cooperagents.workers.mini_swe_worker import BusComm, run_mini_swe_agent
 
 _SUBMIT = "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
+_PUBLISH = "printf 'private example' > /shared-tests/worker1/private-example.py"
 _WORKERS = ("worker1", "worker2")
 _HISTORICAL = (
     "\n\nTEAMMATES: worker2 (feature 2) are implementing their features RIGHT NOW in parallel "
@@ -49,6 +51,11 @@ def test_invalid_channel_selector(arm):
         channel_run(arm)
 
 
+def test_channel_run_indices_are_one_based():
+    with pytest.raises(ValueError, match="positive rollout index"):
+        ChannelRun(arm="a1", run_id="study", pair_id="fixture", rollout_idx=0)
+
+
 @pytest.fixture
 def episode(tmp_path, monkeypatch):
     def no_network(*args, **kwargs):
@@ -58,14 +65,25 @@ def episode(tmp_path, monkeypatch):
     monkeypatch.setattr(socket.socket, "connect", no_network)
     monkeypatch.setattr("cooperagents.harness._GITSHARE", str(tmp_path / "git-share"))
     seed_env = LocalEnv.fresh(workdir=str(tmp_path))
-    # Only the prompt test uses this in-process double. The Linux integration
-    # test exercises the actual mount boundary.
+    # The Linux integration test exercises the actual mount boundary.
     monkeypatch.setattr(SharedTests, "prepare", lambda self, envs: None)
-    monkeypatch.setattr(SharedTests, "execute", lambda self, env, worker, cmd, *, timeout, **_: env.execute(cmd, timeout=timeout))
+
+    def execute(tests, env, worker, command, *, timeout, **kwargs):
+        if command.endswith(_PUBLISH):
+            assert worker == "worker1"
+            with tests.mounts(worker) as (own, _, _):
+                (own / "private-example.py").write_bytes(b"private example")
+            return ExecResult("", 0)
+        assert worker in _WORKERS
+        return env.execute(command, timeout=timeout)
+
+    monkeypatch.setattr(SharedTests, "execute", execute)
     monkeypatch.setattr(LocalEnv, "finish_shared_tests", lambda self, workers: None, raising=False)
 
-    def run(arm, *, forged=False):
+    def run(arm, *, forged=False, repair=False):
         calls = {worker: [] for worker in _WORKERS}
+        if repair:
+            calls["integrator1"] = []
         gate_calls = []
         bus = InMemoryBus("attempt")
         # Seed a direct and broadcast message independently of model dispatch.
@@ -77,10 +95,25 @@ def episode(tmp_path, monkeypatch):
 
         def query(self, messages, **kwargs):
             task = messages[1]["content"]
-            worker = next(worker for worker in _WORKERS if f"Implement {worker}." in task)
+            worker = (
+                "integrator1" if repair and "You are the merge integrator." in task
+                else next(worker for worker in _WORKERS if f"Implement {worker}." in task)
+            )
             tools = [tool["function"]["name"] for tool in self._tools]
             calls[worker].append((list(messages), tools))
             command = _SUBMIT
+            if repair:
+                commands = {
+                    "worker1": [
+                        "printf 'broken = (\\n' > broken.py",
+                        *([_PUBLISH] if arm == "a4" else []),
+                    ],
+                    "worker2": ["printf 'other = 2\\n' > second.py"],
+                    "integrator1": ["printf 'broken = 1\\n' > broken.py"],
+                }[worker]
+                index = len(calls[worker]) - 1
+                if index < len(commands):
+                    command = commands[index]
             action = {"tool_name": "bash", "tool_call_id": "action", "command": command}
             if forged and len(calls[worker]) == 1:
                 if worker == "worker1":
@@ -100,6 +133,7 @@ def episode(tmp_path, monkeypatch):
             assignments=[Assignment(agent_id=w, task=f"Implement {w}.", feature_id=i) for i, w in enumerate(_WORKERS, 1)],
             worker="mini_swe", shared_workspace=True, seed_prior=False, coop_tools=True, git_share=True,
             deterministic_coordinator=True, completion_gate=gate, tool_protocol=True,
+            repair_integrator=repair, focused_repair=repair, repair_attempts=2,
         )
         path = tmp_path / (arm or "default") / "trajectory.jsonl.gz"
         journal = Trajectory(path)
@@ -112,9 +146,23 @@ def episode(tmp_path, monkeypatch):
             journal.close()
         with open_events(path) as stream:
             rows = [json.loads(line) for line in stream]
-        assert [seed.status for seed in result.seeds.values()] == ["submitted", "submitted"]
-        assert len(set(gate_calls)) == 2
+        assert [seed.status for seed in result.seeds.values()] == ["submitted"] * (3 if repair else 2)
+        assert len(set(gate_calls)) == (3 if repair else 2)
         assert result.metrics["coordinator_events"] == []
+        if repair:
+            assert len(calls["integrator1"]) == 2
+            assert [
+                row["data"]["response"]["exit_code"] for row in rows
+                if row["actor"] == "merge_gate" and row["event"] == "response"
+            ] == [1, 0]
+            assert result.integrated.status == "submitted"
+            assert "+broken = 1" in result.integrated.patch
+            assert "+other = 2" in result.integrated.patch
+            assert "private-example.py" not in result.integrated.patch
+            if arm == "a4":
+                published, = [ChannelEvent.from_dict(row["data"]) for row in rows
+                              if row["event"] == "channel_event" and row["data"]["kind"] == "published"]
+                assert read_shared_test_evidence(path, published) == b"private example"
         return calls, rows, bus
 
     return run
@@ -175,6 +223,29 @@ def test_a4_and_b_prompt_diffs_are_only_the_approved_additions(episode):
         assert b1[1]["content"].replace("\n\n" + _GUIDANCE["b1"], "", 1) == a4[1]["content"]
 
 
+def test_unhealthy_merge_uses_unchanged_focused_repair_in_both_arms(episode):
+    baseline, _, _ = episode(None, repair=True)
+    for arm in ("a1", "a4"):
+        calls, rows, _ = episode(arm, repair=True)
+        messages, tools = calls["integrator1"][0]
+        assert tools == ["bash", "send_message"]
+        assert (messages, tools) == baseline["integrator1"][0]
+        assert "SYNTAX ERRORS" in messages[1]["content"]
+        assert "broken.py" in messages[1]["content"]
+        assert all(row["actor"] != "integrator1" or row["event"] != "channel_event" for row in rows)
+
+
+def test_detach_error_records_transport_error_and_keeps_worker_result(episode, monkeypatch):
+    def fail_detach(*args):
+        raise OSError("fixture detach failure")
+
+    monkeypatch.setattr(LocalEnv, "finish_shared_tests", fail_detach)
+    _, rows, _ = episode("a4")
+    faults = [row for row in rows if row["event"] == "channel_event" and row["data"]["kind"] == "transport_error"]
+    assert {row["actor"] for row in faults} == set(_WORKERS)
+    assert "fixture detach failure" not in json.dumps(rows)
+
+
 def test_peer_message_and_shell_source_events_keep_bodies_out(tmp_path):
     path = tmp_path / "source.jsonl"
     journal = Trajectory(path)
@@ -207,6 +278,29 @@ def test_peer_message_and_shell_source_events_keep_bodies_out(tmp_path):
     assert rows[4].file == file
     assert all(row.evidence.kind == "inferred" and row.evidence.ref.startswith("trajectory:") for row in rows[2:])
     assert rows[-1].channel == Channel.GIT
+
+
+@pytest.mark.parametrize("arm", ["a1", "a4"])
+def test_broadcast_policy_stays_within_the_worker_pair(tmp_path, arm):
+    path = tmp_path / "broadcast.jsonl"
+    journal = Trajectory(path)
+    bus = InMemoryBus("attempt")
+    try:
+        events = ChannelEvents(channel_run(arm), "attempt", list(_WORKERS), journal)
+        for agent in (*_WORKERS, "reviewer"):
+            bus.register_agent(agent, role="member")
+        with bus.broadcast_policy(events.allow_broadcast):
+            bus.broadcast(sender="worker1", content="broadcast body")
+            peer = BusComm(bus, "worker2", channel_events=events) if arm == "a4" else BusComm(bus, "worker2")
+            assert bool(peer.receive()) == (arm == "a4")
+            assert bus.receive("reviewer")[0]["content"] == "broadcast body"
+        bus.broadcast(sender="worker1", content="after attempt")
+        assert bus.receive("worker2")[0]["content"] == "after attempt"
+    finally:
+        journal.close()
+    assert "broadcast body" not in path.read_text()
+    rows = [ChannelEvent.from_dict(json.loads(line)["data"]) for line in path.read_text().splitlines()]
+    assert [row.kind for row in rows] == (["sent", "delivered"] if arm == "a4" else ["suppressed"])
 
 
 def test_study_requires_trajectory_and_historical_team():
