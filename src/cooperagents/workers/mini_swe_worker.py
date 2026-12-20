@@ -17,7 +17,9 @@ from __future__ import annotations
 import os
 import platform
 import re
+import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -35,7 +37,9 @@ from cooperagents.vendor.mini_swe.exceptions import LimitsExceeded, Submitted
 from cooperagents.vendor.mini_swe.models.litellm_model import LitellmModel
 
 if TYPE_CHECKING:
+    from cooperagents.channel_runtime import ChannelEvents
     from cooperagents.repair import RepairInput
+    from cooperagents.shared_tests import SharedTests
 
 _CONFIG = Path(__file__).resolve().parents[1] / "vendor" / "mini_swe" / "config" / "solo.yaml"
 # Exports mini-swe normally injects via `docker run -e` (kill pagers/progress
@@ -69,6 +73,9 @@ class MiniSweEnvAdapter:
         submission_guard: Callable[[bool], str | None] | None = None,
         gate_max_rejections: int = 3,
         trace=None,
+        worker_id: str = "",
+        channel_events: ChannelEvents | None = None,
+        shared_tests: SharedTests | None = None,
     ) -> None:
         self.trace = trace
         self._env = env
@@ -85,6 +92,10 @@ class MiniSweEnvAdapter:
         self._completion_gate = completion_gate
         self._gate_rejections = 0
         self._gate_max_rejections = gate_max_rejections
+        self._worker_id = worker_id
+        self._channel_events = channel_events
+        self._shared_tests = shared_tests
+        self.step = lambda: 0
 
     def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict[str, Any]:
         if self._deadline is not None:
@@ -97,6 +108,16 @@ class MiniSweEnvAdapter:
                     {"role": "exit", "content": "LimitsExceeded", "extra": {"exit_status": "LimitsExceeded", "submission": ""}}
                 )
         command = action.get("command", "")
+        if (
+            self._channel_events is not None and not self._channel_events.run.config.peer_messages
+            and re.match(r"^\s*send_message(?:\s|$)", command)
+        ):
+            from cooperagents.channels import Channel, ChannelEventKind, ChannelEventReason
+
+            self._channel_events.emit(
+                self._worker_id, Channel.PEER_MESSAGE, ChannelEventKind.REJECTED, reason=ChannelEventReason.FORGED_SEND, step=self.step(),
+            )
+            return _disabled_message()
         # models occasionally emit literal NUL bytes; subprocess raises
         # ValueError("embedded null byte") and kills the agent thread
         if "\x00" in command:
@@ -114,7 +135,16 @@ class MiniSweEnvAdapter:
             }
         from cooperagents.trajectory import record_call
 
-        res = record_call(self.trace, self._env.execute, command=_ENV_PREFIX + command, timeout=timeout or self._timeout)
+        observed_files = {}
+
+        def observe(files: dict) -> None:
+            observed_files.update(files)
+
+        execute = self._env.execute
+        if self._shared_tests is not None:
+            def execute(command: str, *, timeout: int):
+                return self._shared_tests.execute(self._env, self._worker_id, command, timeout=timeout, observe=observe)
+        res = record_call(self.trace, execute, command=_ENV_PREFIX + command, timeout=timeout or self._timeout)
         output = {"output": res.stdout, "returncode": res.exit_code, "exception_info": ""}
         raw_output = output.copy()
         try:
@@ -122,7 +152,9 @@ class MiniSweEnvAdapter:
         finally:
             if self.trace is not None:
                 extra = {"raw_output": raw_output} if raw_output != output else {}
-                self.trace("environment_output", action=action, command=_ENV_PREFIX + command, output=output, **extra)
+                seq = self.trace("environment_output", action=action, command=_ENV_PREFIX + command, output=output, **extra)
+                if self._channel_events is not None:
+                    self._channel_events.observe_shell(self._worker_id, command, res.exit_code, self.step(), seq, observed_files)
         return output
 
     def _reject_submission(self, *, executed: bool) -> dict | None:
@@ -265,23 +297,50 @@ class BusComm:
     ``send(recipient, content)`` / ``receive() -> [{"from", "content"}, ...]``.
     Bus receive() drains the inbox, which matches the agent's per-step drain."""
 
-    def __init__(self, bus, agent_id: str, *, group=None) -> None:
+    def __init__(self, bus, agent_id: str, *, group=None, channel_events: ChannelEvents | None = None) -> None:
         self._bus = bus
         self._id = agent_id
         self.group = group
         self.trace = None
         self.step = lambda: 0
+        self._channel_events = channel_events
 
     def send(self, recipient: str, content: str) -> None:
-        if self.group is not None:
-            self.group.publish(self._id, recipient, content)
-        else:
-            self._bus.send(sender=self._id, to=recipient, content=content)
+        events = self._channel_events
+        if events is not None:
+            from cooperagents.channels import Channel, ChannelEventKind
+
+        with events.peer_lock if events is not None else nullcontext():
+            try:
+                if self.group is not None:
+                    self.group.publish(self._id, recipient, content)
+                else:
+                    self._bus.send(sender=self._id, to=recipient, content=content)
+            except Exception:
+                if events is not None:
+                    events.emit(self._id, Channel.PEER_MESSAGE, ChannelEventKind.TRANSPORT_ERROR, step=self.step())
+                raise
+            if events is not None and recipient == events.peers[self._id]:
+                events.emit(self._id, Channel.PEER_MESSAGE, ChannelEventKind.SENT, step=self.step())
         if self.trace is not None:
             self.trace("message_sent", recipient=recipient, content=content, bytes=len(content.encode("utf-8")), step=self.step())
 
     def receive(self) -> list[dict]:
-        messages = [] if self.group is not None else self._bus.receive(self._id)
+        events = self._channel_events
+        if events is not None:
+            from cooperagents.channels import Channel, ChannelEventKind
+
+        with events.peer_lock if events is not None else nullcontext():
+            try:
+                messages = [] if self.group is not None else self._bus.receive(self._id)
+            except Exception:
+                if events is not None:
+                    events.emit(self._id, Channel.PEER_MESSAGE, ChannelEventKind.TRANSPORT_ERROR, step=self.step() + 1)
+                raise
+            if events is not None:
+                for message in messages:
+                    if message["from"] == events.peers[self._id]:
+                        events.emit(self._id, Channel.PEER_MESSAGE, ChannelEventKind.DELIVERED, step=self.step() + 1)
         if self.trace is not None:
             for message in messages:
                 content = message["content"]
@@ -381,6 +440,43 @@ _SEND_MESSAGE_SYSTEM = (
 )
 
 
+def _disabled_message() -> dict:
+    return {"output": "Peer messaging is disabled.", "returncode": 1, "exception_info": ""}
+
+
+class _ChannelAgent(DefaultAgent):
+    """Observe study events at normal action and decision boundaries."""
+
+    def query(self) -> dict:
+        from cooperagents.channels import Channel, ChannelEventKind
+
+        deliveries = []
+        if (
+            self.shared_tests is not None
+            and (self.config.wall_deadline is None or time.time() <= self.config.wall_deadline)
+            and not (0 < self.config.step_limit <= self.n_calls or 0 < self.config.cost_limit <= self.cost)
+        ):
+            notes, deliveries = self.shared_tests.poll(self.agent_id, self.n_calls + 1)
+            if notes:
+                self.add_messages(self.model.format_message(role="user", content="\n".join(notes)))
+        message = super().query()
+        for delivery in deliveries:
+            self.channel_events.emit(self.agent_id, Channel.SHARED_TESTS, ChannelEventKind.DECISION,
+                                     step=self.n_calls, related_event_id=delivery)
+        return message
+
+    def execute_actions(self, message: dict) -> list[dict]:
+        if self.shared_tests is None or not any(
+            action.get("tool_name", "bash") == "bash" for action in message.get("extra", {}).get("actions", [])
+        ):
+            return super().execute_actions(message)
+        self.shared_tests.begin(self.agent_id, self.n_calls)
+        try:
+            return super().execute_actions(message)
+        finally:
+            self.shared_tests.complete(self.agent_id)
+
+
 def run_mini_swe_agent(
     env: Environment,
     *,
@@ -409,6 +505,8 @@ def run_mini_swe_agent(
     repair_input: RepairInput | None = None,
     completion: CompletionBinding | None = None,
     on_start: Callable[[DefaultAgent], None] | None = None,
+    channel_events: ChannelEvents | None = None,
+    shared_tests: SharedTests | None = None,
 ) -> AgentResult:
     """Run one mini-swe DefaultAgent on the shared ``env``; return an AgentResult.
 
@@ -417,6 +515,12 @@ def run_mini_swe_agent(
     """
     if completion is not None and role != "integrator" and not (monitor is not None and monitor.coordination_mode == "group-chat-planning"):
         raise ValueError("completion injection is restricted to integrators")
+    if channel_events is not None:
+        from cooperagents.channel_runtime import ChannelInfrastructureError
+
+        treatment = channel_events.run.config
+        if (comm is not None) != treatment.peer_messages or (shared_tests is not None) != treatment.shared_tests:
+            raise ChannelInfrastructureError("The worker's channel adapters do not match the selected arm")
     cfg = repair_input.agent_config if repair_input is not None else _solo_config()["agent"]
     if repair_input is not None:
         model_config = dict(repair_input.model_config_data)
@@ -493,7 +597,8 @@ def run_mini_swe_agent(
     deadline = (_time.time() + time_limit_s) if time_limit_s else None
     if monitor is not None and monitor.coordination_mode == "group-chat-planning" and time_limit_s:
         deadline = monitor._planning_started + time_limit_s
-    agent = DefaultAgent(
+    agent_class = DefaultAgent if channel_events is None else _ChannelAgent
+    agent = agent_class(
         model,
         MiniSweEnvAdapter(
             env,
@@ -506,6 +611,9 @@ def run_mini_swe_agent(
                 if monitor is not None and monitor._planning else None
             ),
             trace=trace,
+            worker_id=agent_id,
+            channel_events=channel_events,
+            shared_tests=shared_tests,
         ),
         agent_id=agent_id,
         system_template=system_template,
@@ -520,6 +628,14 @@ def run_mini_swe_agent(
         agent.config = agent.config.model_validate(repair_input.agent_config)
         agent.config.wall_deadline = (_time.time() + time_limit_s) if time_limit_s else None
     agent.trace = trace
+    if channel_events is not None:
+        agent.channel_events = channel_events
+        agent.shared_tests = shared_tests
+        agent.env.step = lambda: agent.n_calls
+        if not channel_events.run.config.peer_messages:
+            agent.config.compaction_summary_prompt = agent.config.compaction_summary_prompt.replace(
+                "## COLLEAGUE MESSAGES\nEvery send_message sent and `[Message from …]` received, verbatim, chronological.\n\n", ""
+            )
     if isinstance(comm, BusComm):
         comm.trace = trace
         comm.step = lambda: agent.n_calls
@@ -567,9 +683,20 @@ def run_mini_swe_agent(
         ]
     if poller is not None:
         agent.team_poller = poller  # per-step coordination updates
+        if channel_events is not None:
+            poller.step = lambda: agent.n_calls + 1
     if monitor is not None:
         monitor.register(agent_id, agent)  # C2 coordinator watches live trajectory
     handlers = {}
+    if channel_events is not None and not channel_events.run.config.peer_messages:
+        from cooperagents.channels import Channel, ChannelEventKind, ChannelEventReason
+
+        def reject_peer_message(action: dict) -> dict:
+            channel_events.emit(agent_id, Channel.PEER_MESSAGE, ChannelEventKind.REJECTED,
+                                reason=ChannelEventReason.FORGED_SEND, step=agent.n_calls)
+            return _disabled_message()
+
+        handlers["send_message"] = reject_peer_message
     if task_board is not None:
         handlers.update(task_board.handlers())  # TK4 board tools, host-side
     if spawn_handler is not None:
@@ -646,7 +773,10 @@ def run_mini_swe_agent(
                 else:
                     monitor._failure_kind = "infrastructure"
                     raise PlanningInfrastructureError("Worker completion transport failed") from e
-        elif capture_failed or (completion is not None and isinstance(e, RepairInfrastructureError)):
+        elif (
+            capture_failed or (channel_events is not None and isinstance(e, ChannelInfrastructureError))
+            or (completion is not None and isinstance(e, RepairInfrastructureError))
+        ):
             raise
     finally:
         if monitor is not None:

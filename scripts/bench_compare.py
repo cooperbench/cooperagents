@@ -19,12 +19,15 @@ import argparse
 import copy
 import json
 import os
+import shutil
+import sys
 import tempfile
 import time
 import uuid
 from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from cooperagents import verification as _verification
 from cooperagents.bus.memory import InMemoryBus
@@ -34,6 +37,9 @@ from cooperagents.eval.dataset import WorkItem, image_name, load_subset, read_fe
 from cooperagents.harness import UnifiedHarness
 from cooperagents.initial_plan import InitialPlan, initial_plan_path
 from cooperagents.types import Assignment, TeamSpec
+
+if TYPE_CHECKING:
+    from cooperagents.channel_runtime import ChannelRun
 
 
 def _load_env(path: str | None = None) -> None:
@@ -274,6 +280,7 @@ def run_team(
     persist_worker_patches: bool = False,
     only_first_repair_checkpoint: bool = False,
     collect_source_conflicts: bool = False,
+    channels: ChannelRun | None = None,
 ) -> dict:
     feats = sorted(item.features)
     if reverse_order:
@@ -418,7 +425,7 @@ def run_team(
             res = harness.run(spec, env_factory=lambda _id: task_environment(
                 img, volumes=volumes or None,
                 coordinator_dir=notebook_path.parent if notebook_path is not None and _id in worker_ids else None,
-            ), selector=selector)
+            ), selector=selector, **({"channels": channels} if channels is not None else {}))
         if trajectory:
             trajectory.emit("harness", "pair_end", agents={k: {"status": v.status, "steps": v.steps} for k, v in res.seeds.items()})
     finally:
@@ -534,6 +541,9 @@ def main() -> None:
     ap.add_argument("--resume", action="store_true", help="skip pairs that already have a result.json on disk")
     ap.add_argument("--langfuse", action="store_true", help="export worker and coordinator traces to Langfuse (default: off)")
     ap.add_argument("--record-trajectory", action="store_true", help="append complete agent/coordinator I/O for replay")
+    ap.add_argument("--channel-arm", action="append", help="opt in to a channels-v1 arm (a2 is archive-only)")
+    ap.add_argument("--channel-run-id", help="study run ID for channel evidence")
+    ap.add_argument("--channel-rollout-idx", type=int, help="paired rollout index for channel evidence")
     ap.add_argument("--persist-worker-patches", action="store_true", help="save each worker patch and merge state")
     ap.add_argument("--capture-merged-state", action="store_true", help="capture the merged tree and stop before evaluation")
     ap.add_argument("--checkpoint-repair", action="store_true", help="save worker and repair filesystems and full I/O for replay")
@@ -545,6 +555,29 @@ def main() -> None:
                     help="training collection only: also capture source conflict blocks despite a healthy gate")
     ap.add_argument("--skip-eval", action="store_true", help="write generation artifacts without scoring")
     args = ap.parse_args()
+    if args.channel_arm is not None:
+        from cooperagents.channel_runtime import ChannelRun
+
+        if len(args.channel_arm) != 1:
+            ap.error("Supply exactly one --channel-arm")
+        args.channel_arm = args.channel_arm[0]
+        try:
+            channel_run = ChannelRun(
+                arm=args.channel_arm, run_id=args.channel_run_id, pair_id="validation", rollout_idx=args.channel_rollout_idx,
+            )
+        except ValueError as exc:
+            ap.error(str(exc))
+        if not (
+            args.team_only and not args.solo_only and args.no_seed and args.deterministic_coordinator
+            and args.coop_tools and args.git_share and args.record_trajectory
+        ):
+            ap.error("--channel-arm requires the deterministic Git-sharing team and --record-trajectory")
+        if channel_run.config.shared_tests and (
+            os.getenv("COOPER_RUNTIME") != "apptainer" or sys.platform != "linux" or not shutil.which("apptainer")
+        ):
+            ap.error("Shared tests require a local Linux Apptainer runtime")
+    elif args.channel_run_id is not None or args.channel_rollout_idx is not None:
+        ap.error("Channel evidence keys require --channel-arm")
     if args.persist_worker_patches and (not args.team_only or args.solo_only or not args.no_seed or args.capture_merged_state):
         ap.error("--persist-worker-patches requires --team-only --no-seed and excludes --capture-merged-state")
     if args.capture_merged_state:
@@ -688,6 +721,10 @@ def main() -> None:
                     stop_after_repair_checkpoint=args.stop_after_repair_checkpoint,
                     only_first_repair_checkpoint=args.only_first_repair_checkpoint,
                     collect_source_conflicts=args.collect_source_conflicts,
+                    **({"channels": ChannelRun(
+                        arm=args.channel_arm, run_id=args.channel_run_id, rollout_idx=args.channel_rollout_idx,
+                        pair_id=f"{item.repo}-{item.task_id}-" + "_".join(f"f{f}" for f in sorted(item.features)),
+                    )} if args.channel_arm is not None else {}),
                 )
         except Exception as e:  # noqa: BLE001 - one bad pair (e.g. missing/arch-incompatible image) must not abort the run
             print(f"  SKIP {tag}: {type(e).__name__}: {str(e)[:160]}", flush=True)

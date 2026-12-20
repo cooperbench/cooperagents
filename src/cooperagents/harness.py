@@ -83,6 +83,7 @@ from cooperagents.planner import ancestors, plan_decomposition, topo_levels
 from cooperagents.types import AgentResult, Assignment, RunResult, SubTask, TeamSpec
 
 if TYPE_CHECKING:
+    from cooperagents.channel_runtime import ChannelEvents, ChannelRun
     from cooperagents.completion import CompletionBinding
 
 Planner = Callable[[list[tuple[int, str]], "str | None"], "tuple[list[SubTask], str]"]
@@ -1740,6 +1741,9 @@ class _TeammatePoller:
         self._coordinator = None
         self._gitshare = False
         self._gitshare_last: dict[str, str] = {}
+        self.channel_events: ChannelEvents | None = None
+        self.step = lambda: 0
+        self.suppressed_bus = None
 
     def watch_board(self, bus) -> None:
         self._board_bus = bus
@@ -1752,13 +1756,28 @@ class _TeammatePoller:
 
     def poll(self) -> str:
         notes: list[str] = []
+        if self.channel_events is not None:
+            from cooperagents.channel_runtime import ChannelInfrastructureError
+            from cooperagents.channels import Channel
+            from cooperagents.channels import ChannelEventKind as ChannelKind
+
+        if self.suppressed_bus is not None:
+            for message in self.suppressed_bus.receive(self._self):
+                if message["from"] == self.channel_events.peers[self._self]:
+                    self.channel_events.emit(self._self, Channel.PEER_MESSAGE, ChannelKind.SUPPRESSED, step=self.step())
         if self._gitshare:
             own_env = self._envs.get(self._self)
             for aid in self._envs:
                 if aid == self._self or own_env is None:
                     continue
                 try:
-                    own_env.execute(f"git fetch -q shared {aid} 2>/dev/null || true", timeout=45)
+                    fetch = f"git fetch -q shared {aid} 2>/dev/null"
+                    if self.channel_events is None:
+                        own_env.execute(fetch + " || true", timeout=45)
+                    else:
+                        result = own_env.execute(fetch, timeout=45)
+                        kind = ChannelKind.TRANSPORT_ERROR if result.exit_code else ChannelKind.FETCHED
+                        self.channel_events.emit(self._self, Channel.GIT, kind, step=self.step())
                     files = own_env.execute(
                         f"git diff --name-only HEAD...shared/{aid} 2>/dev/null | grep -v '^.cb_' | head -8"
                     ).stdout.split()
@@ -1771,8 +1790,11 @@ class _TeammatePoller:
                             f"Take their version of a file: `git checkout shared/{aid} -- <file>`. Reuse "
                             "their public names instead of inventing parallel ones."
                         )
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    if self.channel_events is not None:
+                        if isinstance(exc, ChannelInfrastructureError):
+                            raise
+                        self.channel_events.emit(self._self, Channel.GIT, ChannelKind.TRANSPORT_ERROR, step=self.step())
         if self._coordinator is not None:
             notes.extend(self._coordinator.drain(self._self))
         if self._board_bus is not None:
@@ -2179,6 +2201,7 @@ class UnifiedHarness:
         env_factory: EnvFactory,
         llm: LLMClient | None,
         llm_factory: LLMFactory | None,
+        channel_events: ChannelEvents | None = None,
     ) -> RunResult:
         """Coordinated team where **every agent runs in its OWN container**
         (hard constraint — no shared live container).
@@ -2189,6 +2212,8 @@ class UnifiedHarness:
         The last agent's cumulative diff is the integrated submission; an
         optional verify-fix integrator also runs in its own container.
         """
+        shared_tests = None
+        peer_messages = channel_events is None or channel_events.run.config.peer_messages
 
         def pick_llm(agent_id: str, role: str) -> LLMClient:
             if llm_factory is not None:
@@ -2232,8 +2257,11 @@ class UnifiedHarness:
                     command_timeout=self.command_timeout,
                     guard_git=spec.guard_git,
                     temperature=spec.temperature,
-                    comm=BusComm(bus, agent_id, group=monitor if monitor is not None and monitor.coordination_mode != "direct" else None)
-                    if spec.coop_tools
+                    comm=BusComm(
+                        bus, agent_id, group=monitor if monitor is not None and monitor.coordination_mode != "direct" else None,
+                        channel_events=channel_events,
+                    )
+                    if spec.coop_tools and peer_messages
                     else None,
                     poller=poller,
                     tool_protocol=spec.tool_protocol,
@@ -2248,6 +2276,7 @@ class UnifiedHarness:
                     completion=self.repair_completion if role == "integrator" else self.worker_completion,
                     completion_gate=spec.completion_gate,
                     trace=partial(self.trajectory.emit, agent_id) if self.trajectory else None,
+                    **({"channel_events": channel_events, "shared_tests": shared_tests} if channel_events is not None else {}),
                 )
             agent = Agent(
                 agent_id=agent_id,
@@ -2400,6 +2429,13 @@ class UnifiedHarness:
                     env = env_factory(assignment.agent_id)
                     register_cleanup(env.cleanup)
                     coop_envs[assignment.agent_id] = env
+                if channel_events is not None and channel_events.run.config.shared_tests:
+                    from cooperagents.shared_tests import SharedTests
+
+                    scratch = Path(self.trajectory.path).resolve().parent
+                    shared_tests = SharedTests(channel_events, scratch)
+                    register_cleanup(shared_tests.close)
+                    shared_tests.prepare(coop_envs)
                 if spec.deterministic_coordinator:
                     deterministic = _DeterministicCoordinator(
                         coop_envs, interval=self.deterministic_coordinator_interval_s, complete=self.coordinator_complete,
@@ -2554,10 +2590,16 @@ class UnifiedHarness:
                             "Follow the host-provided phase. Coordinate proposed edit regions, shared interfaces and dependencies."
                         ) if self.coordination_variant == "human-prompt" else a.task + (
                             f"\n\nTEAMMATES: {mates} are implementing their features RIGHT NOW in parallel "
-                            "copies of this repo; your diffs will be merged at the end. Coordinate via the "
-                            "send_message tool (incoming messages appear as [Message from ...]): agree on "
-                            "shared names/signatures early and avoid editing the same regions."
+                            "copies of this repo; your diffs will be merged at the end."
                         )
+                        if self.coordination_variant != "human-prompt":
+                            if peer_messages:
+                                task += (
+                                    " Coordinate via the send_message tool (incoming messages appear as [Message from ...]): "
+                                    "agree on shared names/signatures early and avoid editing the same regions."
+                                )
+                            else:
+                                task += " Agree on shared names/signatures early and avoid editing the same regions."
                         if spec.preserve_invariants and a.feature_id is not None:
                             # Q8: the published check is used ONLY for best-of-N candidate
                             # selection (cross-attempt agreement probes); it is stripped
@@ -2584,13 +2626,13 @@ class UnifiedHarness:
                                 "finished (task_update). Check the whole board (task_list) before editing "
                                 "files a teammate's tasks mention. Keep titles short; spend steps on code."
                             )
-                        if spec.wait_protocol:
+                        if spec.wait_protocol and peer_messages:
                             task += (
                                 "\n\nIf you need an agreed public name/signature from a teammate BEFORE you "
                                 "can proceed, use send_message with wait:true — the reply comes back in the "
                                 "same tool output."
                             )
-                        if spec.tool_protocol and coordinator is None:
+                        if spec.tool_protocol and coordinator is None and peer_messages:
                             first_mate = next((x.agent_id for x in assignments if x.agent_id != a.agent_id), "your teammate")
                             task += (
                                 f"\n\nCOORDINATION PROTOCOL — your FIRST action must be a send_message to "
@@ -2617,10 +2659,24 @@ class UnifiedHarness:
                             poller.watch_board(bus)
                         if poller is not None and (coordinator or deterministic):
                             poller.watch_coordinator(coordinator or deterministic)
-                        r = run_on_shared(
-                            env, a.agent_id, a.role, task, a.feature_id, poller=poller, monitor=coordinator,
-                            time_limit_s=spec.agent_time_limit, deterministic_monitor=deterministic,
-                        )
+                        if channel_events is not None:
+                            from cooperagents.channel_runtime import shared_tests_prompt
+
+                            task += shared_tests_prompt(channel_events.run.config, a.agent_id, channel_events.peers[a.agent_id])
+                            poller.channel_events = channel_events
+                            if not peer_messages:
+                                poller.suppressed_bus = bus
+                        try:
+                            r = run_on_shared(
+                                env, a.agent_id, a.role, task, a.feature_id, poller=poller, monitor=coordinator,
+                                time_limit_s=spec.agent_time_limit, deterministic_monitor=deterministic,
+                            )
+                        finally:
+                            if shared_tests is not None:
+                                try:
+                                    shared_tests.finish(a.agent_id)
+                                finally:
+                                    env.finish_shared_tests(channel_events.peers)
 
                         return a.agent_id, r, "" if self.planning_only else collect_diff(env, a.agent_id, r)
                     return None  # unreachable
@@ -3341,7 +3397,18 @@ class UnifiedHarness:
         llm_factory: LLMFactory | None = None,
         selector: Callable[[list[RunResult]], int] | None = None,
         planner: Planner | None = None,
+        channels: ChannelRun | None = None,
     ) -> RunResult:
+        if channels is not None:
+            from cooperagents.channel_runtime import ChannelEvents, ChannelRun
+
+            if (
+                not isinstance(channels, ChannelRun)
+                or not spec.deterministic_coordinator or not spec.git_share or spec.best_of_n != 1
+                or spec.task_board or spec.claim_mode or spec.allow_spawn_tool or spec.contract_first
+                or self.langfuse or self.planning_only or self.trajectory is None
+            ):
+                raise ValueError("Channel runs require a single deterministic Git-sharing team and an existing trajectory journal")
         if spec.deterministic_coordinator and spec.coordinator:
             raise ValueError("Coordinator families are mutually exclusive")
         if spec.deterministic_coordinator and (
@@ -3423,6 +3490,10 @@ class UnifiedHarness:
             raise ValueError("provide either llm or llm_factory")
         bus = self.bus or InMemoryBus(spec.run_id)
         assignments = self._build_assignments(spec)
+        channel_events = (
+            ChannelEvents(channels, spec.run_id, [a.agent_id for a in assignments], self.trajectory)
+            if channels is not None else None
+        )
         if self.checkpoint_dir is not None:
             from cooperagents.repair import describe_gate
 
@@ -3465,6 +3536,8 @@ class UnifiedHarness:
         if spec.shared_workspace and spec.best_of_n > 1:
             return self._run_best_of_n(spec, assignments, env_factory, llm, llm_factory, selector)
         if spec.shared_workspace:
+            if channel_events is not None:
+                return self._run_isolated(spec, assignments, bus, env_factory, llm, llm_factory, channel_events)
             return self._run_isolated(spec, assignments, bus, env_factory, llm, llm_factory)
         n_seed = len(assignments)
         cap = spec.max_agents if spec.max_agents is not None else n_seed

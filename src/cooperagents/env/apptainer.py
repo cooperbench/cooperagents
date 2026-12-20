@@ -98,6 +98,43 @@ class ApptainerEnv(Environment):
             raise
 
     def execute(self, command: str, *, timeout: int = 60) -> ExecResult:
+        return self._execute(command, timeout=timeout)
+
+    def prepare_shared_tests(self, workers: tuple[str, ...], private_root: Path) -> None:
+        """Reserve mountpoints in the writable root before any worker runs."""
+        with self._lock:
+            exposed = (self.root / "fs", *self._checkpoint_mounts.values())
+            if any(private_root.resolve().is_relative_to(path.resolve()) for path in exposed):
+                raise ValueError("Shared-test storage overlaps an existing sandbox mount")
+            target = self.root / "fs/shared-tests"
+            target.mkdir()
+            for worker in workers:
+                (target / worker).mkdir()
+
+    def finish_shared_tests(self, workers) -> None:
+        with self._lock:
+            target = self.root / "fs/shared-tests"
+            for worker in workers:
+                (target / worker).rmdir()
+            target.rmdir()
+
+    def execute_shared_tests(
+        self, command: str, *, mount_root: Path, worker: str, peer: str, own: Path, snapshot: Path, timeout: int = 60,
+    ) -> ExecResult:
+        # Keep mounts on the worker commands only. Git synchronization and
+        # completion checks still use the original execution path.
+        if any(not path.is_absolute() or any(char in str(path) for char in ",:\n\r") for path in (mount_root, own, snapshot)):
+            raise ValueError("Invalid shared-test bind sources")
+        binds = [
+            "--no-privs",
+            "--bind", f"{mount_root}:/shared-tests:ro",
+            "--bind", f"{own}:/shared-tests/{worker}",
+            "--bind", f"{snapshot}:/shared-tests/{peer}:ro",
+        ]
+        hidden_bind_env = "unset APPTAINER_BIND APPTAINER_BINDPATH SINGULARITY_BIND SINGULARITY_BINDPATH"
+        return self._execute(f"{hidden_bind_env}\n{command}", timeout=timeout, binds=binds)
+
+    def _execute(self, command: str, *, timeout: int, binds: list[str] | None = None) -> ExecResult:
         # Serialize commands within one writable filesystem, including Git sync.
         with self._lock:
             if self._closed:
@@ -107,8 +144,9 @@ class ApptainerEnv(Environment):
                 f"printf %s {shlex.quote(marker)}\n"
                 f'cd {shlex.quote(self.repo_path)} || {{ echo "__COOPER_REPO_UNAVAILABLE__"; exit 125; }}\n{command}'
             )
+            argv = self._argv if binds is None else [*self._argv[:-3], *binds, *self._argv[-3:]]
             result, _ = run_limited(
-                [*self._argv, "bash", "-s"],
+                [*argv, "bash", "-s"],
                 input_text=script,
                 timeout=timeout,
                 env=self._host_env,
